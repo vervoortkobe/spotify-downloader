@@ -154,39 +154,42 @@ class _AppBottomNavState extends State<AppBottomNav> {
                   NavigationDestination(
                     icon: Icon(
                       Icons.explore_outlined,
-                      color: SpotterfyTheme.text,
+                      color: SpotterfyTheme.muted,
                     ),
                     selectedIcon: Icon(
                       Icons.explore,
-                      color: SpotterfyTheme.text,
+                      color: SpotterfyTheme.primary,
                     ),
                     label: 'Discover',
                   ),
                   NavigationDestination(
-                    icon: Icon(Icons.search, color: SpotterfyTheme.text),
+                    icon: Icon(Icons.search, color: SpotterfyTheme.muted),
                     selectedIcon: Icon(
                       Icons.search,
-                      color: SpotterfyTheme.text,
+                      color: SpotterfyTheme.primary,
                     ),
                     label: 'Search',
                   ),
                   NavigationDestination(
                     icon: Icon(
                       Icons.library_music_outlined,
-                      color: SpotterfyTheme.text,
+                      color: SpotterfyTheme.muted,
                     ),
                     selectedIcon: Icon(
                       Icons.library_music,
-                      color: SpotterfyTheme.text,
+                      color: SpotterfyTheme.primary,
                     ),
                     label: 'Library',
                   ),
                   NavigationDestination(
                     icon: Icon(
                       Icons.forum_outlined,
-                      color: SpotterfyTheme.text,
+                      color: SpotterfyTheme.muted,
                     ),
-                    selectedIcon: Icon(Icons.forum, color: SpotterfyTheme.text),
+                    selectedIcon: Icon(
+                      Icons.forum,
+                      color: SpotterfyTheme.primary,
+                    ),
                     label: 'Chat',
                   ),
                 ],

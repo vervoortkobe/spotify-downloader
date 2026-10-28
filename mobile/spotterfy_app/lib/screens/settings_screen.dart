@@ -569,12 +569,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
       animation: controller,
       builder: (context, _) {
         final on = controller.resumeLastPosition;
+        final player = context.read<PlayerProvider>();
         Future<void> set(bool value) async {
           await controller.setResumeLastPosition(value);
           if (!value) {
-            await context.read<PlayerProvider>().forgetLastPlaybackPosition();
+            await player.forgetLastPlaybackPosition();
           } else {
-            await context.read<PlayerProvider>().persistCurrentPlaybackState();
+            await player.persistCurrentPlaybackState();
           }
         }
 

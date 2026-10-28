@@ -88,9 +88,9 @@ class SpotterfyTheme {
   /// Used by the main tab background and the login/onboarding waves, which used
   /// to hardcode a green-tinted ramp that ignored the palette entirely.
   static List<Color> get pageGradient => [
-    Color.alphaBlend(primary.withValues(alpha: 0.24), const Color(0xFF0B1A10)),
-    Color.alphaBlend(primary.withValues(alpha: 0.09), const Color(0xFF071009)),
-    const Color(0xFF030604),
+    Color.alphaBlend(primary.withValues(alpha: 0.45), const Color(0xFF0B1A10)),
+    Color.alphaBlend(primary.withValues(alpha: 0.22), const Color(0xFF071009)),
+    Color.alphaBlend(primary.withValues(alpha: 0.08), const Color(0xFF030604)),
   ];
 
   /// Accents offered by the theme page. Each is checked for legibility against
