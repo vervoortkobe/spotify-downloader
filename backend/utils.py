@@ -4,7 +4,6 @@ import os
 import re
 import threading
 import time
-import urllib.request
 
 import requests
 from yt_dlp import YoutubeDL
@@ -14,58 +13,91 @@ from mutagen.mp3 import MP3
 from flask import Response, stream_with_context
 
 from audio_client import PlaylistClient
-from config import progress_store, scrape_job_progress, CANCELLED_TRACKS, CANCELLED_PLAYLIST_JOBS, _playlist_client
+from config import progress_store, scrape_job_progress, CANCELLED_TRACKS, CANCELLED_PLAYLIST_JOBS, _playlist_client, WARP_PROXY_URL
+
+_DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/120.0.0.0 Safari/537.36"
+)
 
 
-def _get_proxy_url() -> str | None:
-    return os.environ.get("ALL_PROXY") or os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY") or os.environ.get("all_proxy") or os.environ.get("https_proxy") or os.environ.get("http_proxy")
+def _get_proxy_url() -> str:
+    """Return the WARP proxy URL.
+
+    All network calls must use WARP. There is no direct fallback, so this
+    function always returns a proxy URL (config default is 127.0.0.1:4000).
+    """
+    return WARP_PROXY_URL
 
 
-def _get_proxy_for_requests() -> dict[str, str] | None:
+def _get_proxy_for_requests() -> dict[str, str]:
     proxy_url = _get_proxy_url()
-    if proxy_url:
-        return {"http": proxy_url, "https": proxy_url}
-    return None
+    return {"http": proxy_url, "https": proxy_url}
 
 
-def _get_proxy_for_ytdlp() -> str | None:
+def _get_proxy_for_ytdlp() -> str:
     return _get_proxy_url()
 
 
-def _warp_cli_connected() -> bool:
-    import subprocess as _sp
-    for cmd in (["warp-cli", "--accept-tos", "status"], ["warp-cli", "status"]):
+_WARP_VERIFY_LOCK = threading.Lock()
+_WARP_VERIFY_CACHE = {"ts": 0.0, "works": False, "warp_on": False}
+_WARP_VERIFY_TTL = 25.0
+_WARP_TRACE_URL = "https://www.cloudflare.com/cdn-cgi/trace"
+
+
+def warp_proxy_status(force: bool = False) -> dict:
+    """Return cached WARP proxy status without calling warp-cli or opening
+    bare TCP connections.
+
+    A real HTTP request through the proxy (Cloudflare trace) both validates
+    that the proxy is usable and confirms WARP egress. Bare socket probes and
+    repeated `warp-cli status` calls caused noisy daemon warnings, so status
+    is cached and shared between /api/health and /api/warp-status.
+    """
+    now = time.time()
+    works = False
+    warp_on = False
+    with _WARP_VERIFY_LOCK:
+        cached = _WARP_VERIFY_CACHE
+        if not force and cached["ts"] > 0 and (now - cached["ts"]) < _WARP_VERIFY_TTL:
+            works = bool(cached["works"])
+            warp_on = bool(cached["warp_on"])
+            fresh = True
+        else:
+            fresh = False
+    if not fresh:
         try:
-            r = _sp.run(cmd, capture_output=True, text=True, timeout=2)
-            txt = (r.stdout or "") + (r.stderr or "")
-            if "connected" in txt.lower():
-                return True
+            resp = requests.get(
+                _WARP_TRACE_URL,
+                proxies=_get_proxy_for_requests(),
+                headers={"User-Agent": _DEFAULT_USER_AGENT},
+                timeout=5,
+            )
+            works = resp.status_code == 200
+            warp_on = works and "warp=on" in resp.text.lower()
         except Exception:
-            continue
-    return False
+            works = False
+            warp_on = False
+        with _WARP_VERIFY_LOCK:
+            _WARP_VERIFY_CACHE["ts"] = time.time()
+            _WARP_VERIFY_CACHE["works"] = works
+            _WARP_VERIFY_CACHE["warp_on"] = warp_on
+    connected = bool(works and warp_on)
+    return {
+        "connected": connected,
+        "socket": connected,
+        "proxyWorks": works,
+        "warpOn": warp_on,
+        "proxy": _get_proxy_url(),
+    }
 
 
 def _log_warp_context(action: str):
-    proxy = _get_proxy_url()
-    import socket as _s
-    sock_ok = False
-    try:
-        s = _s.socket(); s.settimeout(1); s.connect(("127.0.0.1", 4000)); s.close(); sock_ok = True
-    except Exception:
-        pass
-    cli_ok = _warp_cli_connected()
-    if cli_ok and sock_ok and proxy:
-        print(f"[WARP Proxy] {action} - Connected (proxy mode via {proxy})", flush=True)
-    elif cli_ok and sock_ok and not proxy:
-        print(f"[WARP Proxy] {action} - Connected (tunnel mode, proxy socket ok but no env - traffic via WARP)", flush=True)
-    elif cli_ok and not sock_ok:
-        print(f"[WARP Proxy] {action} - Connected (tunnel mode via WARP daemon - direct egress is already through WARP)", flush=True)
-    elif proxy and sock_ok:
-        print(f"[WARP Proxy] {action} - Connected via {proxy} (proxy socket ok, cli not confirming)", flush=True)
-    elif proxy and not sock_ok:
-        print(f"[WARP Proxy] {action} - Degraded (env {proxy} but socket down)", flush=True)
-    else:
-        print(f"[WARP Proxy] {action} - Disconnected (direct mode, no WARP cli/daemon)", flush=True)
+    # No network probe here: the actual request immediately following this
+    # log goes through the WARP proxy anyway, and bare socket probes make the
+    # WARP daemon emit "Socks greeting failed" warnings.
+    print(f"[WARP Proxy] {action} - via {_get_proxy_url()}", flush=True)
 
 # YouTube search result cache: avoids re-searching the same track
 _YT_CACHE: dict[str, tuple[str, str, float]] = {}
@@ -98,10 +130,12 @@ def _yt_cache_set(title: str, artists: str, thumbnail: str, video_url: str) -> N
 
 
 def _youtube_extractor_args():
+    # Let yt-dlp pick its default (currently tv_samsung/visionos) clients.
+    # The previous web/web_embedded + formats=missing_pot setup only returned
+    # storyboard (mhtml) formats and 403/404 googlevideo URLs.
     return {
         "youtube": {
-            "player_client": ["web", "web_embedded"],
-            "formats": ["missing_pot"],
+            "player_client": ["default"],
         }
     }
 
@@ -160,6 +194,174 @@ def _best_thumbnail_url(thumbnails, fallback=""):
     return best_url or fallback or ""
 
 
+_AUDIO_CONTENT_TYPES = {
+    "m4a": "audio/mp4",
+    "mp4": "audio/mp4",
+    "webm": "audio/webm",
+    "ogg": "audio/ogg",
+    "opus": "audio/ogg",
+    "mp3": "audio/mpeg",
+    "aac": "audio/aac",
+}
+
+
+def _audio_content_type(fmt) -> str:
+    ext = str((fmt or {}).get("ext") or "").lower()
+    return _AUDIO_CONTENT_TYPES.get(ext, "audio/webm")
+
+
+def _is_storyboard_format(fmt: dict) -> bool:
+    ext = str(fmt.get("ext") or "").lower()
+    format_id = str(fmt.get("format_id") or "").lower()
+    protocol = str(fmt.get("protocol") or "").lower()
+    if ext in ("mhtml", "json"):
+        return True
+    if format_id.startswith("sb"):
+        return True
+    if protocol in ("mhtml", "json"):
+        return True
+    return False
+
+
+def _is_direct_http_audio_url(fmt: dict) -> bool:
+    url = str(fmt.get("url") or "")
+    if not url.lower().startswith(("http://", "https://")):
+        return False
+    protocol = str(fmt.get("protocol") or "").lower()
+    bare_url = url.split("?", 1)[0].lower()
+    if "m3u8" in protocol or "dash" in protocol or bare_url.endswith((".m3u8", ".mpd")):
+        return False
+    return True
+
+
+def _pick_audio_format(formats):
+    """Pick the best directly streamable audio format.
+
+    Explicitly rejects storyboards/image-only entries (``sb*`` / ``mhtml``),
+    HLS/DASH manifests, and video-only formats. Audio-only HTTPS formats are
+    preferred; muxed formats are only a last resort and must actually contain
+    an audio codec.
+    """
+    candidates = []
+    for order, fmt in enumerate(formats or []):
+        if not isinstance(fmt, dict):
+            continue
+        if not fmt.get("url") or _is_storyboard_format(fmt):
+            continue
+        if not _is_direct_http_audio_url(fmt):
+            continue
+        ext = str(fmt.get("ext") or "").lower()
+        vcodec = str(fmt.get("vcodec") or "").lower()
+        acodec = str(fmt.get("acodec") or "").lower()
+        has_video = vcodec not in ("", "none")
+        has_audio_codec = acodec not in ("", "none")
+        if not has_audio_codec:
+            # A few muxed/audio formats omit acodec in metadata; accept them
+            # only when there is no video stream and they look like audio.
+            if has_video or ext not in ("m4a", "webm", "mp4", "ogg", "opus", "mp3", "aac"):
+                continue
+            if not (fmt.get("abr") or fmt.get("tbr")):
+                continue
+        is_audio_only = not has_video
+        abr = 0.0
+        for key in ("abr", "tbr"):
+            try:
+                value = float(fmt.get(key) or 0)
+            except (TypeError, ValueError):
+                value = 0.0
+            if value > 0:
+                abr = value
+                break
+        ext_rank = 2 if ext in ("m4a", "mp4", "mp3") else 1 if ext in ("webm", "ogg", "opus") else 0
+        score = (1 if is_audio_only else 0, ext_rank, abr, order)
+        candidates.append((score, fmt))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
+
+_SEARCH_CACHE: dict[tuple[str, int], tuple[float, list[dict]]] = {}
+_SEARCH_CACHE_LOCK = threading.Lock()
+_SEARCH_CACHE_TTL = 60.0
+
+
+def search_youtube_tracks(query: str, limit: int = 15) -> list[dict]:
+    """Search YouTube for songs (flat extraction, single fast round-trip)."""
+    query = (query or "").strip()
+    if not query:
+        return []
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        limit = 15
+    limit = max(1, min(limit, 30))
+
+    cache_key = (query.lower(), limit)
+    with _SEARCH_CACHE_LOCK:
+        cached = _SEARCH_CACHE.get(cache_key)
+        if cached and (time.time() - cached[0]) < _SEARCH_CACHE_TTL:
+            return [dict(track) for track in cached[1]]
+
+    _log_warp_context("search_tracks")
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "skip_download": True,
+        "extract_flat": "in_playlist",
+        "extractor_args": _youtube_extractor_args(),
+        "remote_components": ["ejs:github"],
+        "proxy": _get_proxy_for_ytdlp(),
+        "socket_timeout": 20,
+        "cachedir": False,
+        "logger": _QuietYTDLPLogger(),
+    }
+    info = extract_info(f"ytsearch{limit}:{query}", opts, download=False)
+    entries = info.get("entries") or [] if isinstance(info, dict) else []
+
+    tracks = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        vid = entry.get("id") or ""
+        if not vid:
+            continue
+        entry_url = entry.get("url") or entry.get("webpage_url") or ""
+        if not str(entry_url).startswith("http"):
+            entry_url = f"https://www.youtube.com/watch?v={vid}"
+        thumbnail = _best_thumbnail_url(
+            entry.get("thumbnails") or [],
+            entry.get("thumbnail") or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+        )
+        if not thumbnail:
+            thumbnail = f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+        try:
+            duration_ms = int(float(entry.get("duration") or 0) * 1000)
+        except (TypeError, ValueError):
+            duration_ms = 0
+        tracks.append({
+            "id": f"yt_{vid}",
+            "title": entry.get("title") or "Unknown Track",
+            "artists": entry.get("channel") or entry.get("uploader") or entry.get("creator") or "",
+            "album": "",
+            "cover": thumbnail,
+            "releaseDate": "",
+            "downloadLink": "",
+            "sourceUrl": f"https://www.youtube.com/watch?v={vid}",
+            "durationMs": duration_ms,
+        })
+
+    with _SEARCH_CACHE_LOCK:
+        _SEARCH_CACHE[cache_key] = (time.time(), [dict(track) for track in tracks])
+        if len(_SEARCH_CACHE) > 200:
+            cutoff = time.time() - _SEARCH_CACHE_TTL
+            for key in [k for k, v in _SEARCH_CACHE.items() if v[0] < cutoff]:
+                _SEARCH_CACHE.pop(key, None)
+    return tracks
+
+
 def _run_ytdl_once(source, base_opts, download=False):
     ydl_opts = dict(base_opts)
     ydl_opts["quiet"] = True
@@ -193,16 +395,14 @@ def get_yt_info(track_title, artists):
     try:
         _log_warp_context("get_yt_info")
         search_query = f"ytsearch1:{track_title} {artists} audio"
-        proxy_url = _get_proxy_for_ytdlp()
         base_opts = {
             "quiet": True,
             "noplaylist": True,
             "skip_download": True,
             "extractor_args": _youtube_extractor_args(),
             "remote_components": ["ejs:github"],
+            "proxy": _get_proxy_for_ytdlp(),
         }
-        if proxy_url:
-            base_opts["proxy"] = proxy_url
         info = extract_info(search_query, base_opts, download=False)
         if 'entries' in info and info['entries']:
             info = info['entries'][0]
@@ -247,7 +447,6 @@ def detect_url_service(url):
 
 def scrape_external_data(url, service, url_type, progress_job_id=None):
     is_flat = url_type == "playlist"
-    proxy_url = _get_proxy_for_ytdlp()
     base_opts = {
         "quiet": True,
         "skip_download": True,
@@ -255,9 +454,8 @@ def scrape_external_data(url, service, url_type, progress_job_id=None):
         "extractor_args": _youtube_extractor_args(),
         "remote_components": ["ejs:github"],
         "cachedir": False,
+        "proxy": _get_proxy_for_ytdlp(),
     }
-    if proxy_url:
-        base_opts["proxy"] = proxy_url
     info = extract_info(url, base_opts, download=False)
 
     if not info:
@@ -408,20 +606,19 @@ def download_track_logic(track_id, track_title, artists, album, release_date, co
 
     download_strategies = [
         _youtube_extractor_args(),
-        {"youtube": {"player_client": ["android"], "formats": ["missing_pot"]}},
+        {"youtube": {"player_client": ["visionos"]}},
     ]
 
     info = None
     final_path = None
     last_error = None
     try:
-        proxy_url = _get_proxy_for_ytdlp()
         for strat_idx, extractor_args in enumerate(download_strategies, 1):
             if final_path:
                 break
             print(f"[Download] {track_title} - trying strategy {strat_idx}/{len(download_strategies)}", flush=True)
             base_opts = {
-                "format": "bestaudio/best",
+                "format": "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
                 "noplaylist": True,
                 "quiet": True,
                 "outtmpl": output_template,
@@ -435,9 +632,8 @@ def download_track_logic(track_id, track_title, artists, album, release_date, co
                 ],
                 "extractor_args": extractor_args,
                 "remote_components": ["ejs:github"],
+                "proxy": _get_proxy_for_ytdlp(),
             }
-            if proxy_url:
-                base_opts["proxy"] = proxy_url
             try:
                 info = _run_ytdl_once(source, base_opts, download=True)
                 if not info or ('entries' in info and not info['entries']):
@@ -448,7 +644,6 @@ def download_track_logic(track_id, track_title, artists, album, release_date, co
                 if 'entries' in info and info['entries']:
                     info = info['entries'][0]
 
-                filepath = _QuietYTDLPLogger  # placeholder, use ydl
                 ydl_opts = dict(base_opts)
                 ydl_opts["quiet"] = True
                 ydl_opts["no_warnings"] = True
@@ -491,138 +686,290 @@ def download_track_logic(track_id, track_title, artists, album, release_date, co
     return final_path
 
 
-def open_audio_stream(source, range_header=None):
+_AUDIO_URL_CACHE: dict[str, tuple[str, str, dict, float]] = {}
+_AUDIO_CACHE_LOCK = threading.Lock()
+# URLs are validated with a live request on every playback, so they can be
+# reused for a long time; a dead URL falls through to a fresh extraction.
+_AUDIO_CACHE_MAX_AGE = 6 * 3600
+_AUDIO_KEY_LOCKS: dict[str, threading.Lock] = {}
+_AUDIO_KEY_LOCKS_GUARD = threading.Lock()
+
+
+def _audio_cache_key(source: str) -> str:
+    text = (source or "").strip()
+    match = re.search(
+        r"(?:youtube\.com/watch\?.*v=|youtu\.be/|music\.youtube\.com/watch\?.*v=|youtube\.com/shorts/)([a-zA-Z0-9_-]{11})",
+        text,
+    )
+    if match:
+        return f"yt:{match.group(1)}"
+    return f"src:{text}"
+
+
+def _audio_key_lock(key: str) -> threading.Lock:
+    with _AUDIO_KEY_LOCKS_GUARD:
+        lock = _AUDIO_KEY_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _AUDIO_KEY_LOCKS[key] = lock
+        return lock
+
+
+def _audio_cache_get(key: str):
+    with _AUDIO_CACHE_LOCK:
+        entry = _AUDIO_URL_CACHE.get(key)
+        if not entry:
+            return None
+        url, content_type, headers, ts = entry
+        if (time.time() - ts) > _AUDIO_CACHE_MAX_AGE:
+            _AUDIO_URL_CACHE.pop(key, None)
+            return None
+        return url, content_type, dict(headers), ts
+
+
+def _audio_cache_set(key: str, url: str, content_type: str, headers: dict) -> None:
+    with _AUDIO_CACHE_LOCK:
+        _AUDIO_URL_CACHE[key] = (url, content_type, dict(headers or {}), time.time())
+        if len(_AUDIO_URL_CACHE) > 500:
+            now = time.time()
+            for stale_key in [
+                k for k, v in _AUDIO_URL_CACHE.items() if (now - v[3]) > _AUDIO_CACHE_MAX_AGE
+            ]:
+                _AUDIO_URL_CACHE.pop(stale_key, None)
+            if len(_AUDIO_URL_CACHE) > 500:
+                oldest = sorted(_AUDIO_URL_CACHE.items(), key=lambda kv: kv[1][3])[:100]
+                for old_key, _ in oldest:
+                    _AUDIO_URL_CACHE.pop(old_key, None)
+
+
+def _audio_cache_drop(key: str) -> None:
+    with _AUDIO_CACHE_LOCK:
+        _AUDIO_URL_CACHE.pop(key, None)
+
+
+def _open_upstream_audio(
+    audio_url: str,
+    content_type: str,
+    base_headers: dict,
+    range_header: str | None,
+    head_only: bool = False,
+    label: str = "",
+):
+    req_headers = {
+        str(k): str(v)
+        for k, v in (base_headers or {}).items()
+        if v is not None
+    }
+    if not any(k.lower() == "user-agent" for k in req_headers):
+        req_headers["User-Agent"] = _DEFAULT_USER_AGENT
+    if range_header:
+        req_headers["Range"] = range_header
+
+    try:
+        upstream = requests.get(
+            audio_url,
+            headers=req_headers,
+            stream=True,
+            proxies=_get_proxy_for_requests(),
+            timeout=30,
+            allow_redirects=True,
+        )
+    except Exception as exc:
+        return None, None, f"googlevideo request failed: {exc}"
+
+    if upstream.status_code not in (200, 206):
+        status = upstream.status_code
+        try:
+            upstream.close()
+        except Exception:
+            pass
+        return None, None, f"googlevideo returned HTTP {status}"
+
+    status_code = upstream.status_code
+    resp_headers = {
+        "Content-Type": content_type,
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "no-cache",
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges, Content-Type",
+    }
+    content_length = upstream.headers.get("Content-Length")
+    if content_length:
+        resp_headers["Content-Length"] = content_length
+    content_range = upstream.headers.get("Content-Range")
+    if content_range:
+        resp_headers["Content-Range"] = content_range
+    elif status_code == 206 and range_header:
+        resp_headers["Content-Range"] = range_header.replace("bytes=", "bytes ") + "/*"
+
+    print(
+        f"[Stream] {label + ' ' if label else ''}SUCCESS: status={status_code} ct={content_type} "
+        f"length={content_length or 'chunked'}",
+        flush=True,
+    )
+
+    if head_only:
+        try:
+            upstream.close()
+        except Exception:
+            pass
+        return (
+            Response(b"", status=status_code, headers=resp_headers),
+            status_code,
+            None,
+        )
+
+    def generate(_upstream=upstream):
+        try:
+            for chunk in _upstream.iter_content(chunk_size=65536):
+                if chunk:
+                    yield chunk
+        finally:
+            try:
+                _upstream.close()
+            except Exception:
+                pass
+
+    return (
+        Response(
+            stream_with_context(generate()),
+            status=status_code,
+            headers=resp_headers,
+            direct_passthrough=True,
+        ),
+        status_code,
+        None,
+    )
+
+
+def open_audio_stream(source, range_header=None, head_only=False):
     _log_warp_context("stream")
-    proxy_url = _get_proxy_for_ytdlp()
-    proxy_dict = _get_proxy_for_requests()
-    strategies = [
-        _youtube_extractor_args(),
-        {"youtube": {"player_client": ["android"], "formats": ["missing_pot"]}},
-        {"youtube": {"player_client": ["ios"], "formats": ["missing_pot"]}},
-    ]
     print(f"[Stream] Requested source: {source[:200]}", flush=True)
     if range_header:
         print(f"[Stream] Range header: {range_header}", flush=True)
-    last_err = None
-    for strat_idx, extractor_args in enumerate(strategies, 1):
-        player_clients = extractor_args.get("youtube", {}).get("player_client", [])
-        base_opts = {
-            "format": "bestaudio/best",
-            "noplaylist": True,
-            "quiet": True,
-            "no_warnings": True,
-            "socket_timeout": 30,
-            "extractor_args": extractor_args,
-            "remote_components": ["ejs:github"],
-        }
-        if proxy_url:
-            base_opts["proxy"] = proxy_url
-        try:
-            print(f"[Stream] Strategy {strat_idx} ({player_clients}): extracting info...", flush=True)
-            with YoutubeDL(base_opts) as ydl:
-                info = ydl.extract_info(source, download=False)
+
+    key = _audio_cache_key(source)
+    # Single-flight per source: concurrent requests for the same track wait
+    # for one extraction and then reuse the cached googlevideo URL instead of
+    # running several yt-dlp processes in parallel.
+    with _audio_key_lock(key):
+        cached = _audio_cache_get(key)
+        if cached:
+            cached_url, cached_type, cached_headers, _ = cached
+            response, _, cache_err = _open_upstream_audio(
+                cached_url,
+                cached_type,
+                cached_headers,
+                range_header,
+                head_only=head_only,
+                label="Cache",
+            )
+            if response is not None:
+                return response, None
+            print(
+                f"[Stream] Cached audio URL failed ({cache_err}); re-extracting...",
+                flush=True,
+            )
+            _audio_cache_drop(key)
+
+        strategies = [
+            _youtube_extractor_args(),
+            {"youtube": {"player_client": ["visionos"]}},
+        ]
+        last_err = None
+        for strat_idx, extractor_args in enumerate(strategies, 1):
+            player_clients = extractor_args.get("youtube", {}).get("player_client", [])
+            base_opts = {
+                "format": "bestaudio/best",
+                "noplaylist": True,
+                "quiet": True,
+                "no_warnings": True,
+                "socket_timeout": 30,
+                "extractor_args": extractor_args,
+                "remote_components": ["ejs:github"],
+                "proxy": _get_proxy_for_ytdlp(),
+                "cachedir": False,
+            }
+            try:
+                print(
+                    f"[Stream] Strategy {strat_idx} ({player_clients}): extracting info...",
+                    flush=True,
+                )
+                with YoutubeDL(base_opts) as ydl:
+                    info = ydl.extract_info(source, download=False)
                 if not info or ('entries' in info and not info.get('entries')):
                     last_err = f"Strategy {strat_idx} ({player_clients}): no results returned"
                     print(f"[Stream] {last_err}", flush=True)
                     continue
                 if 'entries' in info and info['entries']:
                     info = info['entries'][0]
+                if not isinstance(info, dict):
+                    last_err = f"Strategy {strat_idx} ({player_clients}): invalid info payload"
+                    continue
+                # A flat search result may not include formats; resolve the video.
+                if not info.get("formats") and info.get("id"):
+                    watch_url = f"https://www.youtube.com/watch?v={info['id']}"
+                    with YoutubeDL(base_opts) as ydl:
+                        info = ydl.extract_info(watch_url, download=False)
+                if not isinstance(info, dict):
+                    last_err = f"Strategy {strat_idx} ({player_clients}): invalid info payload"
+                    continue
+
                 video_title = info.get("title", "Unknown")
                 video_id = info.get("id", "")
                 print(f"[Stream] Found: [{video_id}] {video_title}", flush=True)
-                audio_url = None
-                content_type = "audio/webm"
-                selected_fmt = None
+
                 formats = info.get("formats", []) or []
-                for fmt in reversed(formats):
-                    if fmt.get("vcodec") == "none" and fmt.get("url"):
-                        ext = fmt.get("ext", "webm")
-                        content_type = f"audio/{ext}" if ext in ("webm", "m4a", "mp4", "ogg", "opus") else "audio/webm"
-                        if ext == "opus":
-                            content_type = "audio/ogg"
-                        audio_url = fmt["url"]
-                        selected_fmt = fmt
-                        print(f"[Stream] Selected audio format: {fmt.get('format_id')} ext={ext} abr={fmt.get('abr', '?')}kbps", flush=True)
-                        break
-                if not audio_url:
-                    for fmt in reversed(formats):
-                        if fmt.get("url"):
-                            ext = fmt.get("ext", "webm")
-                            content_type = f"audio/{ext}" if ext in ("webm", "m4a", "mp4", "ogg", "opus") else "audio/webm"
-                            if ext == "opus":
-                                content_type = "audio/ogg"
-                            audio_url = fmt["url"]
-                            selected_fmt = fmt
-                            print(f"[Stream] Fallback format: {fmt.get('format_id')} ext={ext} vcodec={fmt.get('vcodec', '?')}", flush=True)
-                            break
-                if not audio_url:
-                    audio_url = info.get("url", "")
-                    if audio_url:
-                        print("[Stream] Using top-level URL from info dict", flush=True)
-                if not audio_url:
-                    last_err = f"Strategy {strat_idx} ({player_clients}): no streamable URL in any format"
+                selected_fmt = _pick_audio_format(formats)
+                if not selected_fmt:
+                    last_err = (
+                        f"Strategy {strat_idx} ({player_clients}): no streamable audio format available"
+                    )
                     print(f"[Stream] {last_err}", flush=True)
                     continue
-                req_headers = {}
-                fmt_headers = (selected_fmt or {}).get("http_headers") if isinstance(selected_fmt, dict) else None
-                top_headers = info.get("http_headers", {})
-                if isinstance(fmt_headers, dict):
-                    req_headers.update(fmt_headers)
+
+                audio_url = selected_fmt["url"]
+                content_type = _audio_content_type(selected_fmt)
+                print(
+                    f"[Stream] Selected audio format: {selected_fmt.get('format_id')} "
+                    f"ext={selected_fmt.get('ext')} abr={selected_fmt.get('abr', '?')}kbps",
+                    flush=True,
+                )
+                fmt_headers = selected_fmt.get("http_headers")
+                top_headers = info.get("http_headers")
+                if isinstance(fmt_headers, dict) and fmt_headers:
+                    base_headers = dict(fmt_headers)
                 elif isinstance(top_headers, dict):
-                    req_headers.update(top_headers)
-                if "User-Agent" not in req_headers:
-                    req_headers["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-                if range_header:
-                    req_headers["Range"] = range_header
-                print(f"[Stream] Strategy {strat_idx}: proxying via requests to googlevideo (UA={req_headers['User-Agent'][:30]}...)", flush=True)
-                upstream = requests.get(audio_url, headers=req_headers, stream=True, proxies=proxy_dict, timeout=30, allow_redirects=True)
-                if upstream.status_code in (403, 401):
-                    body_snip = upstream.content[:500] if upstream.content else b""
-                    upstream.close()
-                    last_err = f"Strategy {strat_idx} ({player_clients}): googlevideo returned HTTP {upstream.status_code} {body_snip[:200]!r}"
-                    print(f"[Stream] {last_err}", flush=True)
-                    continue
-                if upstream.status_code not in (200, 206):
-                    upstream.close()
-                    last_err = f"Strategy {strat_idx} ({player_clients}): googlevideo returned HTTP {upstream.status_code}"
-                    print(f"[Stream] {last_err}", flush=True)
-                    continue
-                status_code = upstream.status_code
-                resp_headers = {
-                    "Content-Type": content_type,
-                    "Accept-Ranges": "bytes",
-                    "Cache-Control": "no-cache",
-                    "Access-Control-Allow-Origin": "*",
-                    "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges, Content-Type",
-                }
-                content_length = upstream.headers.get("Content-Length")
-                if content_length:
-                    resp_headers["Content-Length"] = content_length
-                content_range = upstream.headers.get("Content-Range")
-                if content_range:
-                    resp_headers["Content-Range"] = content_range
+                    base_headers = dict(top_headers)
                 else:
-                    if status_code == 206 and range_header:
-                        resp_headers["Content-Range"] = range_header.replace("bytes=", "bytes ") + "/*"
-                print(f"[Stream] Strategy {strat_idx} SUCCESS: status={status_code} ct={content_type} length={content_length or 'chunked'}", flush=True)
+                    base_headers = {}
 
-                def generate(_upstream=upstream):
-                    try:
-                        for chunk in _upstream.iter_content(chunk_size=65536):
-                            if chunk:
-                                yield chunk
-                    finally:
-                        _upstream.close()
+                print(
+                    f"[Stream] Strategy {strat_idx}: proxying via WARP to googlevideo...",
+                    flush=True,
+                )
+                response, _, upstream_err = _open_upstream_audio(
+                    audio_url,
+                    content_type,
+                    base_headers,
+                    range_header,
+                    head_only=head_only,
+                    label=f"Strategy {strat_idx}",
+                )
+                if upstream_err:
+                    last_err = f"Strategy {strat_idx} ({player_clients}): {upstream_err}"
+                    print(f"[Stream] {last_err}", flush=True)
+                    continue
 
-                return Response(
-                    stream_with_context(generate()),
-                    status=status_code,
-                    headers=resp_headers,
-                    direct_passthrough=True,
-                ), None
-        except Exception as exc:
-            last_err = f"Strategy {strat_idx} ({player_clients}): {_clean_ytdlp_error(exc)}"
-            print(f"[Stream] Strategy {strat_idx} FAILED: {exc}", flush=True)
-            continue
-    print(f"[Stream] All strategies exhausted for: {source[:150]} - last error: {last_err}", flush=True)
-    return None, last_err or "All extraction strategies failed"
+                _audio_cache_set(key, audio_url, content_type, base_headers)
+                return response, None
+            except Exception as exc:
+                last_err = f"Strategy {strat_idx} ({player_clients}): {_clean_ytdlp_error(exc)}"
+                print(f"[Stream] Strategy {strat_idx} FAILED: {exc}", flush=True)
+                continue
+
+        print(
+            f"[Stream] All strategies exhausted for: {source[:150]} - last error: {last_err}",
+            flush=True,
+        )
+        return None, last_err or "All extraction strategies failed"

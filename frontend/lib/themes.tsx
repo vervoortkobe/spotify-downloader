@@ -1,3 +1,4 @@
+import type { ReactElement } from "react"
 import { SiSpotify, SiYoutube, SiSoundcloud } from "react-icons/si"
 import type { ServiceTheme } from "./types"
 
@@ -8,7 +9,7 @@ export const serviceLabels: Record<string, string> = {
   soundcloud: "SoundCloud",
 }
 
-export const serviceIcons: Record<string, JSX.Element> = {
+export const serviceIcons: Record<string, ReactElement> = {
   spotify: <SiSpotify className="h-5 w-5 text-[#1DB954]" />,
   youtube: <SiYoutube className="h-5 w-5 text-[#FF0000]" />,
   soundcloud: <SiSoundcloud className="h-5 w-5 text-[#FF7700]" />,

@@ -9,6 +9,7 @@ import 'package:spotterfy_app/screens/playlist_detail_screen.dart';
 import 'package:spotterfy_app/screens/admin_screen.dart';
 import 'package:spotterfy_app/screens/jam_screen.dart';
 import 'package:spotterfy_app/screens/login_screen.dart';
+import 'package:spotterfy_app/screens/yt_search_screen.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -127,6 +128,14 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
         ),
         actions: [
+          IconButton(
+            icon: const Icon(Icons.search, color: Color(0xFF10b981)),
+            tooltip: 'Search YouTube',
+            onPressed: () => Navigator.push(
+              context,
+              MaterialPageRoute(builder: (_) => const YtSearchScreen()),
+            ),
+          ),
           if (auth.isAdmin)
             IconButton(
               icon: Icon(
@@ -260,6 +269,30 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
               contentPadding:
                   const EdgeInsets.symmetric(vertical: 0, horizontal: 12),
+            ),
+          ),
+          const SizedBox(height: 10),
+          SizedBox(
+            width: double.infinity,
+            child: OutlinedButton.icon(
+              onPressed: () => Navigator.push(
+                context,
+                MaterialPageRoute(builder: (_) => const YtSearchScreen()),
+              ),
+              icon: const Icon(Icons.travel_explore,
+                  size: 18, color: Color(0xFF10b981)),
+              label: const Text(
+                'Search songs on YouTube',
+                style: TextStyle(
+                    color: Color(0xFF10b981), fontWeight: FontWeight.w600),
+              ),
+              style: OutlinedButton.styleFrom(
+                side: const BorderSide(color: Color(0xFF1a3a2a)),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                padding: const EdgeInsets.symmetric(vertical: 12),
+              ),
             ),
           ),
         ],

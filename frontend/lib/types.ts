@@ -7,6 +7,7 @@ export interface Track {
   releaseDate: string
   downloadLink: string
   sourceUrl?: string
+  durationMs?: number
 }
 
 export interface ServiceTheme {

@@ -26,8 +26,8 @@ WORKDIR /app
 # Copy requirements file first to take advantage of Docker layer caching
 COPY requirements.txt .
 
-# Upgrade pip and install latest yt-dlp first for reliable downloads, then install all requirements
-RUN pip install --no-cache-dir --upgrade pip yt-dlp && \
+# Upgrade pip and install pinned requirements (including yt-dlp)
+RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r requirements.txt
 
 # Configure yt-dlp to use remote EJS components for JS challenge solving
@@ -49,6 +49,7 @@ EXPOSE 5000
 ENV PYTHONPATH=/app
 
 # Set WARP proxy for yt-dlp, requests, and httpx
+ENV WARP_PROXY_URL=http://127.0.0.1:4000
 ENV ALL_PROXY=http://127.0.0.1:4000
 ENV HTTP_PROXY=http://127.0.0.1:4000
 ENV HTTPS_PROXY=http://127.0.0.1:4000

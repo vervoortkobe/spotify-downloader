@@ -109,6 +109,60 @@ class ApiService {
     }
   }
 
+  static Future<List<TrackModel>?> searchTracks(
+    String query, {
+    int limit = 20,
+  }) async {
+    try {
+      final uri = Uri.parse('$_baseUrl/search-tracks').replace(
+        queryParameters: {'q': query, 'limit': '$limit'},
+      );
+      final response = await http.get(uri).timeout(const Duration(seconds: 25));
+      if (response.statusCode != 200) {
+        debugPrint('searchTracks non-200: ${response.statusCode}');
+        return null;
+      }
+      final data = jsonDecode(response.body) as Map<String, dynamic>;
+      final raw = data['tracks'];
+      if (raw is! List) return [];
+      return raw
+          .whereType<Map>()
+          .map((t) => TrackModel.fromJson(Map<String, dynamic>.from(t)))
+          .toList();
+    } catch (e) {
+      debugPrint('searchTracks failed: $e');
+      return null;
+    }
+  }
+
+  static Future<TrackModel?> resolveYoutubeTrack(String url) async {
+    try {
+      final response = await http
+          .post(
+            Uri.parse('$_baseUrl/resolve-youtube-url'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({'youtubeUrl': url}),
+          )
+          .timeout(const Duration(seconds: 25));
+      if (response.statusCode != 200) return null;
+      final data = jsonDecode(response.body) as Map<String, dynamic>;
+      final videoId = data['videoId'] as String? ?? '';
+      final duration = data['duration'];
+      final durationMs = duration is num ? (duration * 1000).round() : 0;
+      return TrackModel(
+        id: videoId.isNotEmpty ? 'yt_$videoId' : url,
+        title: data['title'] as String? ?? 'Unknown Track',
+        artists: data['channel'] as String? ?? '',
+        cover: data['thumbnail'] as String? ?? '',
+        sourceUrl: url,
+        durationMs: durationMs,
+      );
+    } catch (e) {
+      debugPrint('resolveYoutubeTrack failed: $e');
+      return null;
+    }
+  }
+
   static String streamTrackUrl(String sourceUrl) {
     return '$_baseUrl/stream?source_url=${Uri.encodeComponent(sourceUrl)}';
   }

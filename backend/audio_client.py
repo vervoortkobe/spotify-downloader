@@ -20,6 +20,8 @@ from typing import Any, Callable, TypeVar
 
 import httpx
 
+from config import WARP_PROXY_URL
+
 T = TypeVar("T")
 
 _DEFAULT_USER_AGENT = (
@@ -30,15 +32,18 @@ _DEFAULT_USER_AGENT = (
 
 
 def _build_spotify_client(proxy: str | None = None, timeout: float = 15.0) -> httpx.Client:
-    """Create an httpx.Client with connection pooling for Spotify API calls."""
-    transport_kwargs = {}
-    if proxy:
-        transport_kwargs["proxy"] = proxy
+    """Create an httpx.Client with connection pooling for Spotify API calls.
+
+    Every request goes through the WARP proxy. ``trust_env`` is disabled so
+    environment changes or missing proxy variables can never silently redirect
+    traffic outside of WARP.
+    """
     return httpx.Client(
         timeout=httpx.Timeout(timeout, connect=10.0),
         limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
         follow_redirects=True,
-        **transport_kwargs,
+        proxy=proxy or WARP_PROXY_URL,
+        trust_env=False,
     )
 
 
@@ -141,7 +146,7 @@ class SpotifyEmbedAPI:
         if session:
             self._session = session
         else:
-            self._session = _build_spotify_client()
+            self._session = _build_spotify_client(proxy=proxy)
         self._cached_token: str | None = None
         self._token_expiry: float = 0
 
@@ -569,12 +574,13 @@ class PlaylistClient:
         *,
         session: httpx.Client | None = None,
         base_urls: Sequence[str] | None = None,
+        proxy: str | None = None,
     ) -> None:
         if session:
             self._session = session
         else:
-            self._session = _build_spotify_client()
-        self._embed_api = SpotifyEmbedAPI(session=self._session)
+            self._session = _build_spotify_client(proxy=proxy)
+        self._embed_api = SpotifyEmbedAPI(session=self._session, proxy=proxy)
 
     def get_playlist_metadata(self, playlist_id: str) -> PlaylistInfo:
         """Get playlist metadata."""

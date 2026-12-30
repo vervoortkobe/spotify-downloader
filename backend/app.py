@@ -15,42 +15,36 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 
-def _warp_cli_connected() -> bool:
-    import subprocess as _sp
-    for cmd in (["warp-cli", "--accept-tos", "status"], ["warp-cli", "status"]):
-        try:
-            r = _sp.run(cmd, capture_output=True, text=True, timeout=2)
-            txt = (r.stdout or "") + (r.stderr or "")
-            if "connected" in txt.lower():
-                return True
-        except Exception:
-            continue
-    return False
-
-
 def _log_warp_startup():
-    import socket as _s
-    proxy = os.environ.get("ALL_PROXY") or os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY") or ""
-    sock_ok = False
+    """Log initial WARP proxy status once using a real proxied request.
+
+    We intentionally do not call `warp-cli status` or open bare TCP probes
+    here: those produced noisy WARP daemon warnings and are unnecessary
+    because every outbound request is forced through the proxy URL anyway.
+    """
     try:
-        s = _s.socket(); s.settimeout(2); s.connect(("127.0.0.1", 4000)); s.close(); sock_ok = True
-    except Exception:
-        pass
-    cli_ok = _warp_cli_connected()
-    if cli_ok and sock_ok and proxy:
-        print(f"[WARP Proxy] Connected (proxy mode via {proxy} on 127.0.0.1:4000 - WARP tunnel active)", flush=True)
-    elif cli_ok and not sock_ok and proxy:
-        print(f"[WARP Proxy] Connected (tunnel mode - WARP daemon Connected, proxy env {proxy} but socket not listening - egress still via WARP)", flush=True)
-    elif cli_ok and not sock_ok and not proxy:
-        print("[WARP Proxy] Connected (tunnel mode - WARP daemon Connected, no proxy needed - host egress is via WARP)", flush=True)
-    elif cli_ok and sock_ok and not proxy:
-        print("[WARP Proxy] Connected (tunnel+proxy socket ok, traffic via WARP)", flush=True)
-    elif proxy and sock_ok:
-        print(f"[WARP Proxy] Connected (proxy socket ok via {proxy}, cli not confirming)", flush=True)
-    elif proxy and not sock_ok:
-        print(f"[WARP Proxy] Degraded - env {proxy} but socket down and cli not connected", flush=True)
-    else:
-        print("[WARP Proxy] Disconnected - no WARP cli, no proxy env/socket (direct egress)", flush=True)
+        from utils import _get_proxy_url, warp_proxy_status
+
+        proxy = _get_proxy_url()
+        status = warp_proxy_status(force=True)
+        if status.get("connected"):
+            print(
+                f"[WARP Proxy] Connected - all traffic via WARP at {proxy}",
+                flush=True,
+            )
+        else:
+            print(
+                f"[WARP Proxy] Degraded - WARP proxy check failed at {proxy} "
+                f"(proxy_works={status.get('proxyWorks')} warp_on={status.get('warpOn')}); "
+                "no direct fallback",
+                flush=True,
+            )
+    except Exception as exc:
+        proxy = os.environ.get("WARP_PROXY_URL") or "http://127.0.0.1:4000"
+        print(
+            f"[WARP Proxy] Status check error for {proxy}: {exc} (no direct fallback)",
+            flush=True,
+        )
 
 
 def create_app():
@@ -67,13 +61,6 @@ def create_app():
     app.register_blueprint(routes)
 
     _log_warp_startup()
-    import threading as _th
-    def _warp_heartbeat():
-        import time as _t
-        while True:
-            _t.sleep(60)
-            _log_warp_startup()
-    _th.Thread(target=_warp_heartbeat, daemon=True).start()
 
     return app
 
@@ -84,7 +71,7 @@ if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
     try:
         from waitress import serve
-        threads = int(os.environ.get("WAITRESS_THREADS", "8"))
+        threads = max(1, int(os.environ.get("THREADS", "6")))
         print(f"[Server] Starting production server (waitress) on 0.0.0.0:{port} with {threads} threads", flush=True)
         serve(app, host="0.0.0.0", port=port, threads=threads)
     except ImportError:

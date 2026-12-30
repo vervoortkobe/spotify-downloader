@@ -136,6 +136,14 @@ export default function SpotifyDownloaderApp({ initialJobId }: { initialJobId?: 
   const inputRef = useRef<HTMLInputElement>(null)
   const [playlistLink, setPlaylistLink] = useState("")
 
+  // YouTube search-as-you-type state
+  const [ytQuery, setYtQuery] = useState("")
+  const [ytResults, setYtResults] = useState<Track[]>([])
+  const [ytSearchLoading, setYtSearchLoading] = useState(false)
+  const [ytSearchError, setYtSearchError] = useState("")
+  const ytSearchAbortRef = useRef<AbortController | null>(null)
+  const ytSearchSeqRef = useRef(0)
+
   const [backendOnline, setBackendOnline] = useState<boolean | null>(null)
   const [warpConnected, setWarpConnected] = useState<boolean | null>(null)
 
@@ -208,6 +216,50 @@ export default function SpotifyDownloaderApp({ initialJobId }: { initialJobId?: 
     const warpInterval = setInterval(checkWarp, 30000)
     return () => clearInterval(warpInterval)
   }, [])
+
+  // Debounced YouTube search-as-you-type (stale requests are aborted/ignored)
+  useEffect(() => {
+    const query = ytQuery.trim()
+    const seq = ++ytSearchSeqRef.current
+    ytSearchAbortRef.current?.abort()
+    ytSearchAbortRef.current = null
+
+    if (query.length < 2) {
+      setYtResults([])
+      setYtSearchLoading(false)
+      setYtSearchError("")
+      return
+    }
+
+    setYtSearchLoading(true)
+    setYtSearchError("")
+
+    const timer = setTimeout(async () => {
+      const controller = new AbortController()
+      ytSearchAbortRef.current = controller
+      try {
+        const res = await fetch(
+          `${API_URL}/api/search-tracks?q=${encodeURIComponent(query)}&limit=15`,
+          { signal: controller.signal }
+        )
+        if (!res.ok) {
+          const body = await res.json().catch(() => ({}))
+          throw new Error(body?.error || `Search failed (HTTP ${res.status})`)
+        }
+        const data = await res.json()
+        if (seq !== ytSearchSeqRef.current) return
+        setYtResults(Array.isArray(data.tracks) ? data.tracks : [])
+      } catch (err: any) {
+        if (err?.name === "AbortError" || seq !== ytSearchSeqRef.current) return
+        setYtSearchError(err?.message || "Search failed")
+        setYtResults([])
+      } finally {
+        if (seq === ytSearchSeqRef.current) setYtSearchLoading(false)
+      }
+    }, 350)
+
+    return () => clearTimeout(timer)
+  }, [ytQuery])
 
   const [downloadProgress, setDownloadProgress] = useState(0)
   const [songsDownloaded, setSongsDownloaded] = useState(0)
@@ -448,7 +500,7 @@ export default function SpotifyDownloaderApp({ initialJobId }: { initialJobId?: 
   }, [tracks])
 
   useEffect(() => {
-    if (tracks.length === 0) {
+    if (tracks.length === 0 && ytResults.length === 0 && ytQuery.trim().length < 2) {
       document.body.style.overflow = "hidden"
     } else {
       document.body.style.overflow = "unset"
@@ -456,7 +508,7 @@ export default function SpotifyDownloaderApp({ initialJobId }: { initialJobId?: 
     return () => {
       document.body.style.overflow = "unset"
     }
-  }, [tracks.length])
+  }, [tracks.length, ytResults.length, ytQuery])
 
   const toggleTrackSelection = (trackId: string) => {
     setSelectedTrackIds((prev) =>
@@ -707,10 +759,34 @@ export default function SpotifyDownloaderApp({ initialJobId }: { initialJobId?: 
   useEffect(() => {
     return () => {
       stopStream()
+      ytSearchAbortRef.current?.abort()
       if (fetchTimerRef.current) clearInterval(fetchTimerRef.current)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  const formatDurationMs = (ms?: number) => {
+    if (!ms || ms <= 0) return ""
+    const totalSeconds = Math.round(ms / 1000)
+    const minutes = Math.floor(totalSeconds / 60)
+    const seconds = totalSeconds % 60
+    return `${minutes}:${String(seconds).padStart(2, "0")}`
+  }
+
+  const openYtResultsAsPlaylist = () => {
+    if (ytResults.length === 0) return
+    const label = ytQuery.trim() ? `YouTube: ${ytQuery.trim()}` : "YouTube Search"
+    setPlaylistName(label)
+    setFetchedService("youtube")
+    setTracks(ytResults)
+    setSelectedTrack(ytResults[0])
+    setFetchElapsed(0)
+    setScrapeProgress(null)
+    setDownloadProgress(100)
+    setTotalSongs(ytResults.length)
+    setSongsDownloaded(ytResults.length)
+    setStatusMessage(`Found ${ytResults.length} tracks`)
+  }
 
   const cancelPlaylistDownload = async () => {
     playlistCancelRequestedRef.current = true
@@ -1511,6 +1587,125 @@ export default function SpotifyDownloaderApp({ initialJobId }: { initialJobId?: 
                 )}
               </button>
             </div>
+          </div>
+
+          {/* YouTube search-as-you-type */}
+          <div className="relative z-20 mt-4 w-full max-w-2xl">
+            <div className="relative flex items-center rounded-2xl border border-[var(--clr-borderLight)] bg-[#0a1410]/90 px-3 py-2 shadow-xl shadow-black/20 backdrop-blur-xl">
+              <Search className="h-4 w-4 shrink-0 text-red-400" />
+              <input
+                type="text"
+                value={ytQuery}
+                onChange={(e) => setYtQuery(e.target.value)}
+                placeholder="Search songs on YouTube..."
+                aria-label="Search songs on YouTube"
+                className="w-full flex-1 border-none bg-transparent px-3 py-2 text-sm text-zinc-100 outline-none placeholder:text-zinc-600 focus:ring-0 md:text-base"
+              />
+              {ytSearchLoading && (
+                <Loader2 className="h-4 w-4 shrink-0 animate-spin text-zinc-400" />
+              )}
+              {ytQuery && !ytSearchLoading && (
+                <button
+                  type="button"
+                  onClick={() => setYtQuery("")}
+                  className="shrink-0 rounded-lg p-1.5 text-zinc-500 transition-colors hover:bg-zinc-800/60 hover:text-zinc-300"
+                  aria-label="Clear YouTube search"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              )}
+            </div>
+            {ytSearchError && (
+              <p className="mt-2 px-1 text-xs text-red-400">{ytSearchError}</p>
+            )}
+            {ytQuery.trim().length >= 2 &&
+              (ytResults.length > 0 || ytSearchLoading) && (
+                <div className="mt-2 overflow-hidden rounded-2xl border border-[var(--clr-borderSubtle)] bg-[#08110c]/95 shadow-2xl shadow-black/40 backdrop-blur-xl">
+                  <div className="flex items-center justify-between border-b border-[var(--clr-borderSubtle)] px-3 py-2 text-xs text-zinc-400">
+                    <span>
+                      {ytSearchLoading
+                        ? "Searching YouTube..."
+                        : `${ytResults.length} result${ytResults.length === 1 ? "" : "s"}`}
+                    </span>
+                    {ytResults.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={openYtResultsAsPlaylist}
+                        className="rounded-md border border-emerald-900/70 bg-emerald-950/50 px-2 py-0.5 text-[11px] font-medium text-emerald-300 transition-colors hover:bg-emerald-900/70 hover:text-emerald-100"
+                      >
+                        Open all in track list
+                      </button>
+                    )}
+                  </div>
+                  <div className="max-h-[320px] overflow-y-auto">
+                    {ytResults.map((track) => {
+                      const isCurrent = streamingTrackId === track.id
+                      const isTrackPlaying = isCurrent && isPlaying
+                      const isTrackLoading = isCurrent && isLoadingStream
+                      return (
+                        <div
+                          key={track.id}
+                          className="flex items-center gap-3 border-b border-white/5 px-3 py-2 last:border-b-0 hover:bg-white/5"
+                        >
+                          {track.cover ? (
+                            // eslint-disable-next-line @next/next/no-img-element
+                            <img
+                              src={track.cover}
+                              alt=""
+                              className="h-10 w-10 shrink-0 rounded-md object-cover"
+                            />
+                          ) : (
+                            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-md bg-zinc-900 text-zinc-500">
+                              <Music2 className="h-4 w-4" />
+                            </div>
+                          )}
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-sm font-medium text-zinc-100">
+                              {track.title}
+                            </p>
+                            <p className="truncate text-xs text-zinc-400">
+                              {track.artists}
+                              {track.durationMs ? ` · ${formatDurationMs(track.durationMs)}` : ""}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => toggleStream(track)}
+                            disabled={backendOnline === false}
+                            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-emerald-900/70 bg-emerald-950/50 text-emerald-300 transition-colors hover:bg-emerald-900/70 hover:text-emerald-100 disabled:opacity-40"
+                            aria-label={isTrackPlaying ? "Pause" : "Play"}
+                          >
+                            {isTrackLoading ? (
+                              <Loader2 className="h-4 w-4 animate-spin" />
+                            ) : isTrackPlaying ? (
+                              <Pause className="h-4 w-4" />
+                            ) : (
+                              <Play className="h-4 w-4" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => downloadTrack(track)}
+                            disabled={
+                              backendOnline === false ||
+                              isDownloadingTrack === track.id ||
+                              isDownloadingAll
+                            }
+                            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-zinc-700/70 bg-zinc-900/50 text-zinc-300 transition-colors hover:bg-zinc-800/70 hover:text-zinc-100 disabled:opacity-40"
+                            aria-label="Download"
+                          >
+                            {isDownloadingTrack === track.id ? (
+                              <Loader2 className="h-4 w-4 animate-spin" />
+                            ) : (
+                              <Download className="h-4 w-4" />
+                            )}
+                          </button>
+                        </div>
+                      )
+                    })}
+                  </div>
+                </div>
+              )}
           </div>
 
           {/* Progress Indicator */}

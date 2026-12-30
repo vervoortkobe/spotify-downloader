@@ -10,8 +10,6 @@ import uuid
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-import subprocess
-
 from flask import Blueprint, jsonify, request, send_file, after_this_request
 
 from audio_client import (
@@ -22,9 +20,25 @@ from audio_client import (
 )
 
 from config import progress_store, scrape_job_progress, scrape_job_results, CANCELLED_TRACKS, CANCELLED_PLAYLIST_JOBS, JOB_STORE, COMPLETED_JOBS_DIR
-from utils import get_yt_info, get_playlist_client, download_track_logic, detect_url_service, scrape_external_data, extract_info, open_audio_stream
+from utils import (
+    get_yt_info,
+    get_playlist_client,
+    download_track_logic,
+    detect_url_service,
+    scrape_external_data,
+    extract_info,
+    open_audio_stream,
+    search_youtube_tracks,
+    warp_proxy_status,
+    _youtube_extractor_args,
+    _get_proxy_for_requests,
+    _get_proxy_for_ytdlp,
+)
 
 routes = Blueprint("routes", __name__)
+
+# Match the server's 6-thread budget by default. Override with THREADS.
+TRACK_WORKERS = max(1, int(os.environ.get("THREADS", "6")))
 
 
 @routes.after_request
@@ -149,7 +163,7 @@ def _run_scrape_job(input_url, service, progress_job_id):
                             )
                     return result
 
-                with ThreadPoolExecutor(max_workers=12) as executor:
+                with ThreadPoolExecutor(max_workers=TRACK_WORKERS) as executor:
                     futures = {
                         executor.submit(process_track_with_progress, track, index, len(raw_tracks)): index
                         for index, track in enumerate(raw_tracks, start=1)
@@ -235,6 +249,34 @@ def get_progress(track_id):
     return jsonify({"progress": progress_store.get(track_id, 0)})
 
 
+@routes.route("/api/search-tracks", methods=["GET", "POST"])
+def search_tracks():
+    """Search YouTube for songs, used by search-as-you-type clients."""
+    data = request.get_json(silent=True) or {}
+    query = str(
+        data.get("query")
+        or data.get("q")
+        or request.args.get("q")
+        or request.args.get("query")
+        or ""
+    ).strip()
+    if not query:
+        return jsonify({"error": "No query provided"}), 400
+
+    try:
+        limit = int(data.get("limit") or request.args.get("limit") or 15)
+    except (TypeError, ValueError):
+        limit = 15
+    limit = max(1, min(limit, 30))
+
+    try:
+        tracks = search_youtube_tracks(query, limit=limit)
+        return jsonify({"tracks": tracks})
+    except Exception as e:
+        print(f"[Search] '{query}' failed: {e}", flush=True)
+        return jsonify({"error": str(e)}), 500
+
+
 @routes.route("/api/resolve-youtube-url", methods=["POST"])
 def resolve_youtube_url():
     try:
@@ -251,13 +293,9 @@ def resolve_youtube_url():
             "quiet": True,
             "noplaylist": True,
             "skip_download": True,
-            "extractor_args": {
-                "youtube": {
-                    "player_client": ["web", "web_embedded"],
-                    "formats": ["missing_pot"]
-                }
-            },
+            "extractor_args": _youtube_extractor_args(),
             "remote_components": ["ejs:github"],
+            "proxy": _get_proxy_for_ytdlp(),
         }
         info = extract_info(youtube_url, ydl_opts, download=False)
 
@@ -295,13 +333,14 @@ def stream_track_get():
 
     print(f"[Stream] {request.method} /api/stream source={source_url[:200]} range={range_header or 'none'}", flush=True)
 
-    resp, err = open_audio_stream(source_url, range_header=range_header)
+    resp, err = open_audio_stream(
+        source_url,
+        range_header=range_header,
+        head_only=(request.method == "HEAD"),
+    )
     if err:
         print(f"[Stream] {request.method} /api/stream FAILED: {err}", flush=True)
         return jsonify({"error": err}), 404
-    if request.method == "HEAD":
-        resp.direct_passthrough = False
-        resp.set_data(b"")
     return resp
 
 
@@ -438,7 +477,7 @@ def process_playlist_job(job_id, tracks, playlist_name):
 
         completed_tracks = [0]
         progress_lock = threading.Lock()
-        with ThreadPoolExecutor(max_workers=12) as executor:
+        with ThreadPoolExecutor(max_workers=TRACK_WORKERS) as executor:
             futures = {
                 executor.submit(process_track_for_zip, track, index, total_tracks): index
                 for index, track in enumerate(tracks, start=1)
@@ -523,77 +562,52 @@ def download_job(job_id):
     )
 
 
+_LAST_HEALTH_LOG_STATE = None
+_LAST_WARP_STATUS_LOG_STATE = None
+
+
 @routes.route("/api/health")
 def health_check():
-    import socket as _s
-    proxy = os.environ.get("ALL_PROXY") or os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY") or ""
-    sock_ok = False
-    try:
-        s = _s.socket(); s.settimeout(1); s.connect(("127.0.0.1", 4000)); s.close(); sock_ok = True
-    except Exception:
-        pass
-    import subprocess as _sp
-    cli_ok = False
-    try:
-        r = _sp.run(["warp-cli", "--accept-tos", "status"], capture_output=True, text=True, timeout=2)
-        cli_ok = "connected" in ((r.stdout or "") + (r.stderr or "")).lower()
-        if not cli_ok:
-            r2 = _sp.run(["warp-cli", "status"], capture_output=True, text=True, timeout=2)
-            cli_ok = "connected" in ((r2.stdout or "") + (r2.stderr or "")).lower()
-    except Exception:
-        pass
-    if cli_ok:
-        warp_label = "Connected (tunnel via WARP)" if not (proxy and sock_ok) else "Connected (proxy)"
-    elif proxy and sock_ok:
-        warp_label = "Connected (proxy)"
-    elif proxy and not sock_ok:
-        warp_label = "Degraded"
-    else:
-        warp_label = "Disconnected"
-    connected = cli_ok or bool(proxy and sock_ok)
-    print(f"[Health] Received check - backend online, [WARP Proxy] {warp_label} (cli={'conn' if cli_ok else 'down'} env={'set' if proxy else 'unset'} socket={'ok' if sock_ok else 'down'})", flush=True)
-    response = jsonify({"online": True, "warp": {"connected": connected, "status": warp_label}})
-    print(f"[Health] Responding: online=True warp={warp_label} connected={connected}", flush=True)
-    return response
+    global _LAST_HEALTH_LOG_STATE
+    status = warp_proxy_status()
+    connected = bool(status.get("connected"))
+    warp_label = "Connected (WARP proxy)" if connected else "Degraded (WARP proxy unavailable)"
+    state = (connected, warp_label)
+    if state != _LAST_HEALTH_LOG_STATE:
+        print(
+            f"[Health] backend online, [WARP Proxy] {warp_label}",
+            flush=True,
+        )
+        _LAST_HEALTH_LOG_STATE = state
+    return jsonify({"online": True, "warp": {"connected": connected, "status": warp_label}})
 
 
 @routes.route("/api/warp-status")
 def warp_status():
-    import socket
-    import subprocess
-    proxy_url = os.environ.get("ALL_PROXY") or os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY") or ""
-    socket_ok = False
-    try:
-        s = socket.socket()
-        s.settimeout(2)
-        s.connect(("127.0.0.1", 4000))
-        s.close()
-        socket_ok = True
-    except Exception:
-        pass
-    cli_text = ""
-    try:
-        r = subprocess.run(["warp-cli", "--accept-tos", "status"], capture_output=True, text=True, timeout=3)
-        cli_text = (r.stdout or "") + (r.stderr or "")
-        if not cli_text.strip():
-            r2 = subprocess.run(["warp-cli", "status"], capture_output=True, text=True, timeout=3)
-            cli_text = (r2.stdout or "") + (r2.stderr or "")
-    except Exception as e:
-        cli_text = str(e)
-    cli_connected = "connected" in cli_text.lower()
-    proxy_works = False
-    if socket_ok:
-        try:
-            prox = {"http": "http://127.0.0.1:4000", "https": "http://127.0.0.1:4000"}
-            pr = requests.get("https://www.cloudflare.com/cdn-cgi/trace", proxies=prox, timeout=5)
-            proxy_works = pr.status_code == 200 and "warp=on" in pr.text.lower()
-            if not proxy_works and pr.status_code == 200:
-                proxy_works = True
-        except Exception:
-            pass
-    connected = cli_connected or (socket_ok and proxy_works) or (socket_ok and bool(proxy_url))
-    print(f"[WARP-Status] socket={socket_ok} cli_connected={cli_connected} proxy_works={proxy_works} env={proxy_url[:30] if proxy_url else 'none'} -> connected={connected} cli={cli_text[:120]!r}", flush=True)
-    return jsonify({"connected": connected, "socket": socket_ok, "cliConnected": cli_connected, "proxyWorks": proxy_works, "envProxy": bool(proxy_url)})
+    global _LAST_WARP_STATUS_LOG_STATE
+    status = warp_proxy_status()
+    connected = bool(status.get("connected"))
+    state = (
+        connected,
+        bool(status.get("socket")),
+        bool(status.get("proxyWorks")),
+        bool(status.get("warpOn")),
+    )
+    if state != _LAST_WARP_STATUS_LOG_STATE:
+        print(
+            f"[WARP-Status] connected={connected} socket={status.get('socket')} "
+            f"proxy_works={status.get('proxyWorks')} warp_on={status.get('warpOn')}",
+            flush=True,
+        )
+        _LAST_WARP_STATUS_LOG_STATE = state
+    return jsonify({
+        "connected": connected,
+        "socket": bool(status.get("socket")),
+        "cliConnected": False,
+        "proxyWorks": bool(status.get("proxyWorks")),
+        "warpOn": bool(status.get("warpOn")),
+        "envProxy": True,
+    })
 
 
 @routes.route("/api/scrape-user-playlists", methods=["POST"])
@@ -613,6 +627,8 @@ def scrape_user_playlists():
         user_id = match.group(1)
 
         session = requests.Session()
+        session.trust_env = False
+        session.proxies.update(_get_proxy_for_requests())
         session.headers.update({
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "

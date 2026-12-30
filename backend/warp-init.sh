@@ -50,43 +50,72 @@ echo "[WARP] Port output: $PORT_OUTPUT"
 CONNECT_OUTPUT=$(warp-cli --accept-tos connect 2>&1 || warp-cli connect 2>&1 || true)
 echo "[WARP] Connect output: $CONNECT_OUTPUT"
 
-# Wait for connection status
-echo "[WARP] Waiting for WARP connection..."
-CONNECTED=false
-for i in {1..30}; do
-    STATUS=$(warp-cli --accept-tos status 2>&1 || warp-cli status 2>&1 || true)
-    echo "[WARP] Status check $i: $STATUS"
-    if echo "$STATUS" | grep -qi "connected"; then
-        echo "[WARP] Connected to Cloudflare WARP!"
-        CONNECTED=true
-        break
+# Always force all app traffic through the local WARP proxy. Never fall back
+# to direct network connections if the proxy is unavailable.
+export WARP_PROXY_URL="${WARP_PROXY_URL:-http://127.0.0.1:4000}"
+export HTTP_PROXY="$WARP_PROXY_URL"
+export HTTPS_PROXY="$WARP_PROXY_URL"
+export ALL_PROXY="$WARP_PROXY_URL"
+export http_proxy="$WARP_PROXY_URL"
+export https_proxy="$WARP_PROXY_URL"
+export all_proxy="$WARP_PROXY_URL"
+
+# Wait for the local WARP proxy port to listen without opening bare TCP
+# connections (those trigger "Socks greeting failed" warnings in WARP).
+proxy_port_listening() {
+    python3 - <<'PY'
+import sys
+for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+    try:
+        lines = open(path, encoding="utf-8").read().splitlines()[1:]
+    except OSError:
+        continue
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        if parts[3] != "0A":  # LISTEN
+            continue
+        try:
+            port = int(parts[1].rsplit(":", 1)[1], 16)
+        except (ValueError, IndexError):
+            continue
+        if port == 4000:
+            sys.exit(0)
+sys.exit(1)
+PY
+}
+
+echo "[WARP] Waiting for WARP proxy on 127.0.0.1:4000..."
+PROXY_READY=false
+for i in {1..45}; do
+    if proxy_port_listening; then
+        # Verify the proxy actually forwards traffic through WARP (warp=on).
+        TRACE=$(curl -fsS --max-time 5 -x "$WARP_PROXY_URL" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || true)
+        if echo "$TRACE" | grep -qi '^warp=on'; then
+            PROXY_READY=true
+            echo "[WARP] Proxy available and verified via WARP at 127.0.0.1:4000"
+            break
+        fi
+    fi
+    # Periodically nudge WARP to reconnect while we wait.
+    if [ $((i % 10)) -eq 0 ]; then
+        warp-cli --accept-tos connect >/dev/null 2>&1 || warp-cli connect >/dev/null 2>&1 || true
     fi
     sleep 1
 done
 
-# Verify local proxy port 4000 is open and accepting socket connections
-PROXY_READY=false
-if python3 -c "import socket; s = socket.socket(); s.settimeout(2); s.connect(('127.0.0.1', 4000)); s.close()" 2>/dev/null; then
-    PROXY_READY=true
-    echo "[WARP] Proxy available and verified listening at 127.0.0.1:4000"
-else
-    # Give it a few extra seconds if WARP just connected
-    echo "[WARP] Waiting for proxy port 4000 socket..."
-    for i in {1..10}; do
-        if python3 -c "import socket; s = socket.socket(); s.settimeout(2); s.connect(('127.0.0.1', 4000)); s.close()" 2>/dev/null; then
-            PROXY_READY=true
-            echo "[WARP] Proxy available and verified listening at 127.0.0.1:4000"
-            break
-        fi
-        sleep 1
-    done
+if [ "$PROXY_READY" = false ]; then
+    echo "[WARP] ERROR: Local proxy port 4000 is not reachable/working." >&2
+    echo "[WARP] Refusing to start without WARP (no direct fallback allowed)." >&2
+    # Best-effort diagnostic only; startup still fails closed.
+    warp-cli --accept-tos status 2>&1 || warp-cli status 2>&1 || true
+    exit 1
 fi
 
-if [ "$PROXY_READY" = false ]; then
-    echo "[WARP] WARNING: Local proxy port 4000 is not reachable."
-    echo "[WARP] Unsetting proxy environment variables to allow direct network connections."
-    unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
-fi
+# Single diagnostic status check after the proxy is confirmed reachable.
+STATUS=$(warp-cli --accept-tos status 2>&1 || warp-cli status 2>&1 || true)
+echo "[WARP] Status: $STATUS"
 
 # Execute the main application command
 echo "[WARP] Starting main application..."
