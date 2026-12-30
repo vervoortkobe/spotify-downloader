@@ -14,3 +14,32 @@
 - Fix Flutter app playlist title: no playlist owner
 - Add Flutter app play queue feature
 - Add Flutter app skip song feature
+- Make themes more Material UI (DriverDash-like UI)
+- Update version numbering
+- Make repo private & put apk releases on /latest
+- Make YT search be responsive (search as you type)
+- Fix song playing/preview
+- Remove non-Warp fallback requests
+- Fix remember last playing song (settings switch button) to make it work correctly!
+- Make song playing faster
+- Add Spotify oauth to connect to an account
+- Fix discover refresh & playlist refresh!
+- If suspended music should stop playing
+- Update buttons layout
+- Create jam btn
+- Message btn
+- Send msg btn
+- Accept fr
+- Deny fr
+- Submit appeal
+- In messages: send gifs, embed links and music share
+- Create own Spotterfy playlists, cant add songs to spotify imported playlists or local stored playlists
+- Make option to make playlist public (added to account)/private
+- Sync queue to firebase, so friends can see what song and playlist (if public) playing with progress (admin can view too)
+- Color progress playing bar
+- Multiple notifs for multiple playlist imports at the same time: with playlist name in notif
+- If playing also put playbutton in playlist header playing state
+- Share song link from within another app directly to Spotterfy import
+- Button to update song source
+- Likes on public playlists/amt saved to library
+- Share link copy button to spotify playlists/yt songs/sc tracks
