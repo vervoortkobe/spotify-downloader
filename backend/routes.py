@@ -354,6 +354,10 @@ def resolve_youtube_url():
         if not info:
             return jsonify({"error": "Could not resolve URL"}), 400
 
+        live_status = str(info.get("live_status") or "").lower()
+        if info.get("is_live") or live_status in ("is_live", "is_upcoming", "post_live"):
+            return jsonify({"error": "Live streams are not supported for playback."}), 400
+
         thumbnails = info.get("thumbnails", [])
         thumbnail = ""
         if thumbnails:

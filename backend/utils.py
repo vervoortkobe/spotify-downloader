@@ -299,6 +299,35 @@ def _pick_audio_format(formats):
 _SEARCH_CACHE: dict[tuple[str, int], tuple[float, list[dict]]] = {}
 _SEARCH_CACHE_LOCK = threading.Lock()
 _SEARCH_CACHE_TTL = 60.0
+_YT_VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+# Long mixes / "playlist" uploads and 24/7 radio streams are not individual
+# songs and the live ones cannot be proxied as a direct audio stream anyway.
+_YT_SEARCH_MAX_DURATION_SECONDS = 20 * 60
+
+
+def _is_song_search_result(entry) -> bool:
+    """Filter YouTube search entries down to regular, playable song videos."""
+    if not isinstance(entry, dict):
+        return False
+    # Skip playlist/channel search results; keep plain video entries.
+    if entry.get("_type") not in (None, "url", "video"):
+        return False
+    ie_key = entry.get("ie_key")
+    if ie_key and ie_key not in ("Youtube", "YoutubeIE"):
+        return False
+    vid = str(entry.get("id") or "")
+    if not _YT_VIDEO_ID_RE.match(vid):
+        return False
+    live_status = str(entry.get("live_status") or "").lower()
+    if entry.get("is_live") or live_status in ("is_live", "is_upcoming", "post_live"):
+        return False
+    try:
+        duration = float(entry.get("duration"))
+    except (TypeError, ValueError):
+        return False
+    if duration <= 0 or duration > _YT_SEARCH_MAX_DURATION_SECONDS:
+        return False
+    return True
 
 
 def search_youtube_tracks(query: str, limit: int = 15) -> list[dict]:
@@ -332,16 +361,21 @@ def search_youtube_tracks(query: str, limit: int = 15) -> list[dict]:
         "cachedir": False,
         "logger": _QuietYTDLPLogger(),
     }
-    info = extract_info(f"ytsearch{limit}:{query}", opts, download=False)
+    # Fetch extra entries so filtering live streams/long mixes still leaves
+    # enough real song results up to `limit`.
+    fetch_limit = min(50, max(limit * 2, limit + 10))
+    info = extract_info(f"ytsearch{fetch_limit}:{query}", opts, download=False)
     entries = info.get("entries") or [] if isinstance(info, dict) else []
 
     tracks = []
+    skipped = 0
     for entry in entries:
-        if not isinstance(entry, dict):
+        if len(tracks) >= limit:
+            break
+        if not _is_song_search_result(entry):
+            skipped += 1
             continue
         vid = entry.get("id") or ""
-        if not vid:
-            continue
         entry_url = entry.get("url") or entry.get("webpage_url") or ""
         if not str(entry_url).startswith("http"):
             entry_url = f"https://www.youtube.com/watch?v={vid}"
@@ -373,7 +407,11 @@ def search_youtube_tracks(query: str, limit: int = 15) -> list[dict]:
             cutoff = time.time() - _SEARCH_CACHE_TTL
             for key in [k for k, v in _SEARCH_CACHE.items() if v[0] < cutoff]:
                 _SEARCH_CACHE.pop(key, None)
-    print(f"[Search] '{query}' (limit={limit}) -> {len(tracks)} results", flush=True)
+    print(
+        f"[Search] '{query}' (limit={limit}) -> {len(tracks)} results "
+        f"(filtered {skipped} live/long/non-video entries)",
+        flush=True,
+    )
     return tracks
 
 
@@ -1059,6 +1097,15 @@ def open_audio_stream(source, range_header=None, head_only=False):
                 video_title = info.get("title", "Unknown")
                 video_id = info.get("id", "")
                 print(f"[Stream] Found: [{video_id}] {video_title}", flush=True)
+
+                live_status = str(info.get("live_status") or "").lower()
+                if info.get("is_live") or live_status in ("is_live", "is_upcoming", "post_live"):
+                    last_err = "Live streams are not supported for playback."
+                    print(
+                        f"[Stream] {last_err} [{video_id}] {video_title}",
+                        flush=True,
+                    )
+                    break
 
                 formats = info.get("formats", []) or []
                 selected_fmt = _pick_audio_format(formats)
