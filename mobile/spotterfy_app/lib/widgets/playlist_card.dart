@@ -1,81 +1,147 @@
 import 'package:flutter/material.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:spotterfy_app/models/playlist_model.dart';
+import 'package:spotterfy_app/theme/app_theme.dart';
+import 'package:spotterfy_app/utils/duration_format.dart';
+import 'package:spotterfy_app/widgets/animated_equalizer.dart';
+import 'package:spotterfy_app/widgets/playlist_play_button.dart';
 
 class PlaylistCard extends StatelessWidget {
   final PlaylistModel playlist;
   final VoidCallback? onTap;
   final VoidCallback? onDelete;
+  final VoidCallback? onPlay;
+
+  /// Long-press action, used for the destructive "delete from library" option.
+  final VoidCallback? onLongPress;
   final bool showDelete;
   final Widget? trailing;
+
+  /// Marks the card as the source of the currently playing track.
+  final bool isPlaying;
+  final bool isActive;
+  final bool showOwner;
 
   const PlaylistCard({
     super.key,
     required this.playlist,
     this.onTap,
     this.onDelete,
+    this.onPlay,
+    this.onLongPress,
     this.showDelete = false,
     this.trailing,
+    this.isPlaying = false,
+    this.isActive = false,
+    this.showOwner = true,
   });
 
   @override
   Widget build(BuildContext context) {
+    final active = isActive || isPlaying;
+    final hasPlay = onPlay != null && playlist.tracks.isNotEmpty;
     return GestureDetector(
       onTap: onTap,
+      onLongPress: onLongPress,
       child: Container(
-        margin: EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-        padding: EdgeInsets.all(12),
+        margin: const EdgeInsets.only(bottom: 10),
+        padding: const EdgeInsets.all(12),
         decoration: BoxDecoration(
-          color: Color(0xFF0f1d17),
+          color: active
+              ? SpotterfyTheme.primary.withValues(alpha: 0.12)
+              : SpotterfyTheme.card,
           borderRadius: BorderRadius.circular(16),
-          border: Border.all(color: Color(0xFF1a3a2a)),
+          border: Border.all(
+            color: active
+                ? SpotterfyTheme.primary.withValues(alpha: 0.55)
+                : SpotterfyTheme.overlay(0.06),
+            width: active ? 1.2 : 1,
+          ),
         ),
         child: Row(
           children: [
-            ClipRRect(
-              borderRadius: BorderRadius.circular(8),
-              child: playlist.coverUrl.isNotEmpty
-                  ? CachedNetworkImage(
-                      imageUrl: playlist.coverUrl,
-                      width: 56,
-                      height: 56,
-                      fit: BoxFit.cover,
-                      placeholder: (_, _) => _placeholder(),
-                      errorWidget: (_, _, _) => _placeholder(),
-                    )
-                  : _placeholder(),
+            _Cover(
+              url: playlist.coverUrl,
+              radius: 12,
+              active: active,
+              animating: isPlaying,
             ),
-            SizedBox(width: 12),
+            const SizedBox(width: 14),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    playlist.name,
+                    // Strips the " - Author" suffix the scraper bakes into
+                    // the stored name; the byline underneath already
+                    // shows the owner, so it was showing up twice.
+                    playlist.displayName,
                     style: TextStyle(
-                      color: Colors.white,
-                      fontSize: 16,
-                      fontWeight: FontWeight.w600,
+                      color: active
+                          ? SpotterfyTheme.primary
+                          : SpotterfyTheme.text,
+                      fontSize: 15,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 0.1,
                     ),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                   ),
-                  SizedBox(height: 4),
+                  const SizedBox(height: 5),
                   Text(
-                    '${playlist.tracks.length} tracks • ${playlist.source}${playlist.isCustom ? ' • Custom' : ''}',
-                    style: TextStyle(color: Color(0xFFa1a1aa), fontSize: 12),
+                    // `sourceLabel` renders the stored slug as a proper name
+                    // (Spotify / YouTube / SoundCloud).
+                    showOwner && playlist.owner.isNotEmpty
+                        ? '${playlist.tracks.length} tracks • ${playlist.sourceLabel} • by ${playlist.owner}'
+                        : '${playlist.tracks.length} tracks • ${playlist.sourceLabel}',
+                    style: TextStyle(
+                      color: SpotterfyTheme.muted,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w500,
+                    ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                   ),
+                  if (playlist.tracks.isNotEmpty) ...[
+                    const SizedBox(height: 3),
+                    Row(
+                      children: [
+                        Icon(
+                          Icons.schedule_rounded,
+                          color: SpotterfyTheme.mutedDark,
+                          size: 12,
+                        ),
+                        const SizedBox(width: 4),
+                        Text(
+                          _totalDuration(playlist),
+                          style: TextStyle(
+                            color: SpotterfyTheme.muted,
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
                 ],
               ),
             ),
             ?trailing,
+            if (hasPlay)
+              PlaylistPlayButton(
+                onPressed: onPlay,
+                isPlaying: isPlaying,
+                isActive: active,
+                tooltip: isPlaying ? 'Pause' : 'Play',
+              ),
             if (showDelete)
               IconButton(
                 icon: Icon(
                   Icons.delete_outline,
-                  color: Color(0xFFef4444),
+                  color: SpotterfyTheme.muted,
                   size: 20,
                 ),
+                tooltip: 'Delete',
                 onPressed: onDelete,
               ),
           ],
@@ -84,12 +150,80 @@ class PlaylistCard extends StatelessWidget {
     );
   }
 
-  Widget _placeholder() {
+  String _totalDuration(PlaylistModel playlist) {
+    final total = playlist.tracks.fold<int>(0, (sum, t) => sum + t.durationMs);
+    return formatDurationMs(total);
+  }
+}
+
+class _Cover extends StatelessWidget {
+  final String url;
+  final double radius;
+  final bool active;
+
+  /// Whether the bars on the active cover sway. A paused playlist keeps the
+  /// marker but stops the animation, so it can never read as playing.
+  final bool animating;
+
+  const _Cover({
+    required this.url,
+    required this.radius,
+    required this.active,
+    required this.animating,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    const size = 58.0;
     return Container(
-      width: 56,
-      height: 56,
-      color: Color(0xFF1a1a2e),
-      child: Icon(Icons.library_music, color: Colors.grey[600], size: 28),
+      width: size,
+      height: size,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(radius),
+        // Faint green rim picks up the active state on the artwork too.
+        border: Border.all(
+          color: active
+              ? SpotterfyTheme.primary.withValues(alpha: 0.6)
+              : SpotterfyTheme.overlay(0.08),
+        ),
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(radius - 1),
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            url.isNotEmpty
+                ? CachedNetworkImage(
+                    imageUrl: url,
+                    width: size,
+                    height: size,
+                    fit: BoxFit.cover,
+                    placeholder: (_, _) => _placeholder(),
+                    errorWidget: (_, _, _) => _placeholder(),
+                  )
+                : _placeholder(),
+            // The source playlist is marked on its artwork, the same way a
+            // playing track is marked in a list, instead of pushing its title
+            // sideways with an icon.
+            if (active)
+              ColoredBox(
+                color: Colors.black.withValues(alpha: 0.55),
+                child: Center(
+                  child: AnimatedEqualizer(size: 22, animating: animating),
+                ),
+              ),
+          ],
+        ),
+      ),
     );
   }
+}
+
+Widget _placeholder() {
+  return Container(
+    width: 58,
+    height: 58,
+    color: SpotterfyTheme.surface,
+    child: Icon(Icons.library_music, color: SpotterfyTheme.muted, size: 26),
+  );
 }

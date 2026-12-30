@@ -8,6 +8,13 @@ services:
     environment:
       - FRONTEND_URL
       - THREADS
+      - SPOTTERFY_API_KEY
+      - RATE_LIMIT_DISABLE
+      - DISCOVER_REFRESH_DISABLE
+      - DISCOVER_REFRESH_HOUR
+      - DISCOVER_REFRESH_WORKERS
+      - FIREBASE_SERVICE_ACCOUNT_JSON
+      - WARP_SVC_LOGS
     cap_add:
       - NET_ADMIN
     devices:
@@ -17,11 +24,15 @@ services:
   frontend:
     build:
       context: ./frontend
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL}
+        NEXT_PUBLIC_SPOTTERFY_API_KEY: ${SPOTTERFY_API_KEY}
     container_name: spotify-downloader-frontend
     ports:
       - "3001:3001"
     depends_on:
       - backend
     environment:
-      - NEXT_PUBLIC_API_URL
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL}
+      NEXT_PUBLIC_SPOTTERFY_API_KEY: ${SPOTTERFY_API_KEY}
     restart: unless-stopped

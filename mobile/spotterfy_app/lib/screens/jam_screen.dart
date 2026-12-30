@@ -1,136 +1,1128 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
-import 'package:spotterfy_app/providers/jam_provider.dart';
+import 'package:spotterfy_app/models/jam_session_model.dart';
 import 'package:spotterfy_app/providers/auth_provider.dart';
+import 'package:spotterfy_app/providers/jam_provider.dart';
 import 'package:spotterfy_app/providers/playlist_provider.dart';
+import 'package:spotterfy_app/providers/social_provider.dart';
+import 'package:spotterfy_app/services/social_service.dart';
+import 'package:spotterfy_app/theme/app_theme.dart';
+import 'package:spotterfy_app/widgets/base_page.dart';
+import 'package:spotterfy_app/widgets/mini_player.dart';
+import 'package:spotterfy_app/widgets/swipe_navigation.dart';
+import 'package:spotterfy_app/screens/chat_screen.dart';
+import 'package:spotterfy_app/screens/notifications_screen.dart';
+import 'package:spotterfy_app/widgets/jam_session_sheet.dart';
+import 'package:spotterfy_app/widgets/presence_avatar.dart';
 
-class JamScreen extends StatelessWidget {
+/// The Chat tab: friend conversations and live jam sessions.
+///
+/// The search box filters *friends* (and their conversations), not jam session
+/// names, because with a friend graph in place "who can I talk to" is the useful
+/// question to ask here.
+class JamScreen extends StatefulWidget {
   const JamScreen({super.key});
+
+  @override
+  State<JamScreen> createState() => _JamScreenState();
+}
+
+class _JamScreenState extends State<JamScreen> {
+  final _searchController = TextEditingController();
+  String _query = '';
+  bool _friendsExpanded = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _searchController.addListener(
+      () =>
+          setState(() => _query = _searchController.text.trim().toLowerCase()),
+    );
+  }
+
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  bool matches(String haystack) =>
+      _query.isEmpty || haystack.toLowerCase().contains(_query);
+
+  /// Friends to offer in a picker. A failed read is treated as "no friends" so
+  /// the picker can prompt instead of throwing out of an async handler.
+  Future<List<SocialUser>> _friendsOrEmpty(String uid) async {
+    try {
+      return await SocialService.instance.friendsOnce(uid);
+    } catch (e) {
+      debugPrint('[Jam] friend picker read failed: $e');
+      return const [];
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     final jam = context.watch<JamProvider>();
+    final social = context.watch<SocialProvider>();
 
-    return Scaffold(
-      backgroundColor: const Color(0xFF07110b),
-      appBar: AppBar(
-        backgroundColor: Colors.transparent,
-        elevation: 0,
-        title: const Text('Jam Sessions', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
-        actions: [
-          IconButton(
-            icon: const Icon(Icons.add, color: Color(0xFF10b981)),
-            onPressed: () => _createSession(context),
-          ),
+    var sessions = jam.activeSessions;
+    if (_query.isNotEmpty) {
+      sessions = sessions
+          .where((s) => s.name.toLowerCase().contains(_query))
+          .toList();
+    }
+
+    final friends = social.friends
+        .where((f) => matches(f.displayName))
+        .toList();
+    final chats = social.chats.where((c) => matches(c.peerName)).toList();
+    final unread = social.unreadNotifications;
+
+    return BasePageScaffold(
+      searchController: _searchController,
+      searchHint: 'Search friends',
+      query: _query,
+      action: IconButton(
+        tooltip: 'Notifications',
+        onPressed: () => Navigator.of(context).push(
+          MaterialPageRoute<void>(builder: (_) => const NotificationsScreen()),
+        ),
+        icon: Stack(
+          clipBehavior: Clip.none,
+          children: [
+            Icon(
+              Icons.notifications_none_rounded,
+              color: SpotterfyTheme.muted,
+              size: 21,
+            ),
+            if (unread > 0)
+              Positioned(
+                right: -7,
+                top: -6,
+                child: Container(
+                  constraints: const BoxConstraints(
+                    minWidth: 15,
+                    minHeight: 15,
+                  ),
+                  padding: const EdgeInsets.symmetric(horizontal: 4),
+                  decoration: BoxDecoration(
+                    color: SpotterfyTheme.primary,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Text(
+                    unread > 99 ? '99+' : '$unread',
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      color: Colors.black,
+                      fontSize: 9,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+        padding: EdgeInsets.zero,
+        constraints: const BoxConstraints(),
+      ),
+      // The mini player is drawn over the bottom of this tab's navigator, so the
+      // button is lifted by the footer's height instead of sitting underneath it.
+      floatingActionButton: Padding(
+        padding: const EdgeInsets.only(bottom: MiniPlayer.footerHeight),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            FloatingActionButton(
+              heroTag: 'newJam',
+              onPressed: () => _createSession(context),
+              backgroundColor: SpotterfyTheme.accentSurface,
+              foregroundColor: SpotterfyTheme.text,
+              tooltip: 'New jam',
+              child: const Icon(Icons.group_add_rounded),
+            ),
+            const SizedBox(height: 10),
+            FloatingActionButton(
+              heroTag: 'newMessage',
+              onPressed: () => _startMessage(context),
+              backgroundColor: SpotterfyTheme.accentSurface,
+              foregroundColor: SpotterfyTheme.text,
+              elevation: 2,
+              tooltip: 'New message',
+              child: const Icon(Icons.chat_bubble_outline_rounded),
+            ),
+          ],
+        ),
+      ),
+      body: ListView(
+        // Clears the mini player: the list scrolls under it, but the last row
+        // must still be reachable.
+        padding: EdgeInsets.only(bottom: MiniPlayer.footerHeight + 56),
+        children: [
+          if (jam.inJam) _jamBanner(context, jam.currentSession!),
+          if (chats.isNotEmpty) ...[
+            _sectionHeader('Chats', count: chats.length),
+            _group([for (final c in chats) _chatRow(context, c)]),
+          ] else if (friends.isEmpty &&
+              sessions.isEmpty &&
+              !jam.inJam &&
+              _query.isEmpty) ...[
+            _emptyEverything(),
+          ],
+
+          if (friends.isNotEmpty) ...[
+            _sectionHeader(
+              'Friends',
+              count: friends.length,
+              trailing: IconButton(
+                icon: Icon(
+                  _friendsExpanded
+                      ? Icons.expand_less_rounded
+                      : Icons.expand_more_rounded,
+                  color: SpotterfyTheme.muted,
+                  size: 20,
+                ),
+                onPressed: () =>
+                    setState(() => _friendsExpanded = !_friendsExpanded),
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(),
+                tooltip: _friendsExpanded ? 'Collapse' : 'Expand',
+              ),
+            ),
+            if (_friendsExpanded || _query.isNotEmpty)
+              ...friends.map((f) => _friendRow(context, f))
+            else
+              SizedBox(
+                height: 78,
+                child: ListView.builder(
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  itemCount: friends.length,
+                  itemBuilder: (_, i) {
+                    final f = friends[i];
+                    return _friendBubble(context, f);
+                  },
+                ),
+              ),
+          ],
+
+          _sectionHeader('Live jams', count: sessions.length),
+          if (sessions.isEmpty)
+            _emptyJams()
+          else
+            ...sessions.map((s) => _jamRow(context, s)),
         ],
       ),
-      body: jam.activeSessions.isEmpty
-          ? Center(
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  const Icon(Icons.groups, color: Color(0xFFa1a1aa), size: 64),
-                  const SizedBox(height: 16),
-                  const Text('No active jam sessions', style: TextStyle(color: Colors.white, fontSize: 18)),
-                  const SizedBox(height: 8),
-                  const Text('Create one or join an existing session',
-                    style: TextStyle(color: Color(0xFFa1a1aa), fontSize: 14)),
-                ],
-              ),
-            )
-          : ListView.builder(
-              itemCount: jam.activeSessions.length,
-              itemBuilder: (_, i) {
-                final s = jam.activeSessions[i];
-                return Container(
-                  margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-                  padding: const EdgeInsets.all(16),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF0f1d17),
-                    borderRadius: BorderRadius.circular(16),
-                    border: Border.all(color: const Color(0xFF1a3a2a)),
-                  ),
-                  child: Row(
-                    children: [
-                      Container(
-                        width: 48, height: 48,
-                        decoration: BoxDecoration(
-                          color: const Color(0xFF1a3a2a),
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                        child: const Icon(Icons.groups, color: Color(0xFF10b981)),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(s.name, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600)),
-                            Text('${s.participants.length} listening',
-                              style: const TextStyle(color: Color(0xFFa1a1aa), fontSize: 12)),
-                          ],
-                        ),
-                      ),
-                      ElevatedButton(
-                        onPressed: () async {
-                          final auth = context.read<AuthProvider>();
-                          if (auth.user == null) return;
-                          await jam.joinSession(auth.user!.uid, s.id);
-                        },
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: const Color(0xFF10b981),
-                          foregroundColor: Colors.white,
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-                        ),
-                        child: const Text('Join'),
-                      ),
-                    ],
-                  ),
-                );
-              },
-            ),
     );
   }
 
-  void _createSession(BuildContext context) {
-    final nameController = TextEditingController();
-    showDialog(
+  /// One rounded surface holding a run of compact rows.
+  ///
+  /// Grouping replaces the old stack of individually-bordered cards: the page
+  /// reads as two lists (what happened, who you talk to) instead of a pile of
+  /// equally loud boxes.
+  Widget _group(List<Widget> rows) {
+    return Container(
+      margin: const EdgeInsets.symmetric(horizontal: 16),
+      clipBehavior: Clip.antiAlias,
+      decoration: BoxDecoration(
+        color: SpotterfyTheme.surface.withValues(alpha: 0.55),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: SpotterfyTheme.borderColor),
+      ),
+      child: Column(
+        children: [
+          for (var i = 0; i < rows.length; i++) ...[
+            if (i > 0)
+              Divider(
+                height: 1,
+                thickness: 1,
+                color: SpotterfyTheme.borderColor.withValues(alpha: 0.7),
+              ),
+            rows[i],
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _sectionHeader(
+    String title, {
+    int badge = 0,
+    int count = 0,
+    VoidCallback? onTap,
+    Widget? trailing,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(18, 18, 10, 8),
+      child: Row(
+        children: [
+          Text(
+            title,
+            style: TextStyle(
+              color: SpotterfyTheme.text,
+              fontSize: 17,
+              fontWeight: FontWeight.w800,
+              letterSpacing: -0.3,
+            ),
+          ),
+          if (count > 0) ...[
+            const SizedBox(width: 7),
+            Text(
+              '$count',
+              style: TextStyle(
+                color: SpotterfyTheme.mutedDark,
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+          if (badge > 0) ...[
+            const SizedBox(width: 7),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+              decoration: BoxDecoration(
+                color: SpotterfyTheme.primary,
+                borderRadius: BorderRadius.circular(20),
+              ),
+              child: Text(
+                '$badge',
+                style: TextStyle(
+                  color: SpotterfyTheme.onAccent,
+                  fontSize: 10,
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+            ),
+          ],
+          const Spacer(),
+          ?trailing,
+          if (onTap != null && badge > 0)
+            TextButton(
+              onPressed: onTap,
+              style: TextButton.styleFrom(
+                minimumSize: const Size(0, 30),
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+              child: Text(
+                'Mark read',
+                style: TextStyle(
+                  color: SpotterfyTheme.muted,
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _chatRow(BuildContext context, ChatThread c) {
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: () => _openThread(context, c),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 9, 10, 9),
+          child: Row(
+            children: [
+              PresenceAvatar(uid: c.peerUid, photoUrl: c.peerPhoto, radius: 17),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      c.peerName,
+                      style: TextStyle(
+                        color: SpotterfyTheme.text,
+                        fontWeight: FontWeight.w600,
+                        fontSize: 13,
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    const SizedBox(height: 1),
+                    Text(
+                      c.lastMessage,
+                      style: TextStyle(
+                        color: SpotterfyTheme.mutedDark,
+                        fontSize: 11.5,
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 6),
+              Icon(
+                Icons.chevron_right_rounded,
+                color: SpotterfyTheme.mutedDark,
+                size: 18,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Friend avatar in the horizontal row, with a live presence dot.
+  Widget _friendBubble(BuildContext context, SocialUser f) {
+    return GestureDetector(
+      onTap: () => _openChat(context, f),
+      child: Container(
+        width: 68,
+        margin: const EdgeInsets.only(right: 10),
+        child: Column(
+          children: [
+            PresenceAvatar(uid: f.uid, photoUrl: f.photoUrl, radius: 22),
+            const SizedBox(height: 6),
+            Text(
+              f.displayName,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.center,
+              style: TextStyle(color: SpotterfyTheme.muted, fontSize: 11),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _friendRow(BuildContext context, SocialUser f) {
+    return ListTile(
+      dense: true,
+      contentPadding: const EdgeInsets.symmetric(horizontal: 18),
+      leading: PresenceAvatar(uid: f.uid, photoUrl: f.photoUrl, radius: 18),
+      title: Text(
+        f.displayName,
+        style: TextStyle(
+          color: SpotterfyTheme.text,
+          fontWeight: FontWeight.w600,
+          fontSize: 13.5,
+        ),
+      ),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          _compactIcon(
+            Icons.graphic_eq_rounded,
+            SpotterfyTheme.primary,
+            'Create a jam',
+            () => _createSession(context, withFriend: f),
+          ),
+          const SizedBox(width: 4),
+          _compactIcon(
+            Icons.chat_bubble_outline_rounded,
+            SpotterfyTheme.text,
+            'Message',
+            () => _openChat(context, f),
+          ),
+        ],
+      ),
+      onTap: () => _openChat(context, f),
+    );
+  }
+
+  Widget _compactIcon(
+    IconData icon,
+    Color color,
+    String tooltip,
+    VoidCallback onTap,
+  ) {
+    return IconButton(
+      icon: Icon(icon, color: color, size: 18),
+      tooltip: tooltip,
+      onPressed: onTap,
+      padding: EdgeInsets.zero,
+      constraints: const BoxConstraints.tightFor(width: 32, height: 32),
+    );
+  }
+
+  Widget _jamRow(BuildContext context, dynamic s) {
+    final jam = context.read<JamProvider>();
+    final auth = context.read<AuthProvider>();
+    return Container(
+      margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+      padding: const EdgeInsets.fromLTRB(12, 11, 12, 11),
+      decoration: BoxDecoration(
+        color: SpotterfyTheme.surface.withValues(alpha: 0.55),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: SpotterfyTheme.borderColor),
+      ),
+      child: Row(
+        children: [
+          Container(
+            width: 38,
+            height: 38,
+            decoration: BoxDecoration(
+              color: SpotterfyTheme.primary.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(11),
+            ),
+            child: Icon(
+              Icons.groups_rounded,
+              color: SpotterfyTheme.primary,
+              size: 20,
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  s.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: SpotterfyTheme.text,
+                    fontWeight: FontWeight.w600,
+                    fontSize: 13.5,
+                  ),
+                ),
+                const SizedBox(height: 1),
+                Text(
+                  '${s.participants.length} listening',
+                  style: TextStyle(
+                    color: SpotterfyTheme.mutedDark,
+                    fontSize: 11.5,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          if (jam.inJam)
+            OutlinedButton(
+              onPressed: null,
+              style: OutlinedButton.styleFrom(
+                disabledForegroundColor: SpotterfyTheme.mutedDark,
+                side: BorderSide(color: SpotterfyTheme.borderColor),
+                minimumSize: const Size(0, 32),
+                padding: const EdgeInsets.symmetric(horizontal: 14),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                shape: const StadiumBorder(),
+                textStyle: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              child: const Text('In a jam'),
+            )
+          else
+            ElevatedButton(
+              onPressed: () async {
+                if (auth.user == null) return;
+                try {
+                  await jam.joinSession(auth.user!.uid, s.id);
+                } on StateError catch (e) {
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(
+                      context,
+                    ).showSnackBar(SnackBar(content: Text('$e')));
+                  }
+                  return;
+                }
+                if (context.mounted) showJamSessionSheet(context);
+              },
+              style: ElevatedButton.styleFrom(
+                backgroundColor: SpotterfyTheme.primaryDark,
+                foregroundColor: SpotterfyTheme.onAccent,
+                elevation: 5,
+                shadowColor: SpotterfyTheme.primary.withValues(alpha: 0.5),
+                minimumSize: const Size(0, 32),
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                shape: const StadiumBorder(),
+                textStyle: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              child: const Text('Join'),
+            ),
+        ],
+      ),
+    );
+  }
+
+  /// Nothing at all yet: no chats, friends or jams.
+  Widget _emptyEverything() {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 44, horizontal: 24),
+      child: Center(
+        child: Column(
+          children: [
+            Container(
+              width: 64,
+              height: 64,
+              decoration: BoxDecoration(
+                color: SpotterfyTheme.primary.withValues(alpha: 0.10),
+                shape: BoxShape.circle,
+              ),
+              child: Icon(
+                Icons.forum_outlined,
+                color: SpotterfyTheme.primary.withValues(alpha: 0.85),
+                size: 30,
+              ),
+            ),
+            const SizedBox(height: 16),
+            Text(
+              'No chats or jams yet',
+              style: TextStyle(
+                color: SpotterfyTheme.text,
+                fontSize: 16,
+                fontWeight: FontWeight.w700,
+                letterSpacing: -0.2,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              'Start a conversation or join a jam session',
+              textAlign: TextAlign.center,
+              style: TextStyle(color: SpotterfyTheme.mutedDark, fontSize: 12),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// No live jams: an icon-led empty block instead of a bare line of text.
+  Widget _emptyJams() {
+    final searching = _query.isNotEmpty;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+      child: Container(
+        padding: const EdgeInsets.symmetric(vertical: 22, horizontal: 16),
+        decoration: BoxDecoration(
+          color: SpotterfyTheme.surface.withValues(alpha: 0.4),
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(
+            color: SpotterfyTheme.borderColor.withValues(alpha: 0.8),
+          ),
+        ),
+        child: Column(
+          children: [
+            Container(
+              width: 44,
+              height: 44,
+              decoration: BoxDecoration(
+                color: SpotterfyTheme.primary.withValues(alpha: 0.10),
+                shape: BoxShape.circle,
+              ),
+              child: Icon(
+                Icons.groups_outlined,
+                color: SpotterfyTheme.primary.withValues(alpha: 0.85),
+                size: 22,
+              ),
+            ),
+            const SizedBox(height: 10),
+            Text(
+              searching ? 'No jams for "$_query"' : 'No live jams right now',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                color: SpotterfyTheme.text,
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(height: 3),
+            Text(
+              searching
+                  ? 'Try another search'
+                  : 'Start one and invite a friend',
+              textAlign: TextAlign.center,
+              style: TextStyle(color: SpotterfyTheme.mutedDark, fontSize: 11.5),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _openChat(BuildContext context, SocialUser peer) {
+    Navigator.push(context, swipeRoute(ChatScreen(peer: peer)));
+  }
+
+  /// Opens a conversation from its thread summary.
+  ///
+  /// [ChatScreen] takes the peer rather than the thread id, so the summary is
+  /// mapped back to a [SocialUser] here.
+  void _openThread(BuildContext context, ChatThread c) {
+    Navigator.push(
+      context,
+      swipeRoute(
+        ChatScreen(
+          peer: SocialUser(
+            uid: c.peerUid,
+            displayName: c.peerName,
+            photoUrl: c.peerPhoto,
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Persistent "you are in a jam" strip. Tapping it opens the session sheet.
+  Widget _jamBanner(BuildContext context, JamSessionModel session) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+      child: Material(
+        color: const Color(0xFF12241c),
+        borderRadius: BorderRadius.circular(16),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: () => showJamSessionSheet(context),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+            child: Row(
+              children: [
+                Container(
+                  width: 34,
+                  height: 34,
+                  decoration: BoxDecoration(
+                    color: SpotterfyTheme.primary.withValues(alpha: 0.14),
+                    shape: BoxShape.circle,
+                  ),
+                  child: Icon(
+                    Icons.groups_rounded,
+                    color: SpotterfyTheme.primary,
+                    size: 18,
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        session.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: SpotterfyTheme.text,
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      const SizedBox(height: 1),
+                      Row(
+                        children: [
+                          Container(
+                            width: 6,
+                            height: 6,
+                            decoration: BoxDecoration(
+                              color: session.isPlaying
+                                  ? SpotterfyTheme.primary
+                                  : SpotterfyTheme.mutedDark,
+                              shape: BoxShape.circle,
+                            ),
+                          ),
+                          const SizedBox(width: 5),
+                          Text(
+                            session.isPlaying ? 'Playing now' : 'Paused',
+                            style: TextStyle(
+                              color: SpotterfyTheme.muted,
+                              fontSize: 11.5,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+                Icon(
+                  Icons.chevron_right_rounded,
+                  color: SpotterfyTheme.muted,
+                  size: 18,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Picks a friend, then asks for the text and sends it.
+  ///
+  /// Two steps on purpose: "send a message" needs both a recipient and content,
+  /// and a single dialog that did both would have to invent a recipient when
+  /// the user only meant to open an existing conversation.
+  Future<void> _startMessage(BuildContext context) async {
+    final uid = context.read<SocialProvider>().uid;
+    if (uid == null) return;
+    final friends = await _friendsOrEmpty(uid);
+    if (!context.mounted) return;
+    if (friends.isEmpty) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('Add a friend first')));
+      return;
+    }
+    final picked = await showModalBottomSheet<SocialUser>(
+      context: context,
+      useRootNavigator: true,
+      backgroundColor: SpotterfyTheme.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (sheetCtx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 18, 20, 4),
+              child: Text(
+                'Message',
+                style: TextStyle(
+                  color: SpotterfyTheme.text,
+                  fontSize: 17,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+            Flexible(
+              child: ListView.builder(
+                shrinkWrap: true,
+                itemCount: friends.length,
+                itemBuilder: (_, i) {
+                  final f = friends[i];
+                  return ListTile(
+                    leading: PresenceAvatar(
+                      uid: f.uid,
+                      photoUrl: f.photoUrl,
+                      radius: 20,
+                    ),
+                    title: Text(
+                      f.displayName,
+                      style: TextStyle(color: SpotterfyTheme.text),
+                    ),
+                    trailing: Icon(
+                      Icons.chevron_right,
+                      color: SpotterfyTheme.muted,
+                    ),
+                    onTap: () => Navigator.pop(sheetCtx, f),
+                  );
+                },
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (picked == null || !context.mounted) return;
+
+    final text = await _promptMessage(context);
+    if (text == null || text.isEmpty || !context.mounted) return;
+    final auth = context.read<AuthProvider>();
+    await context.read<SocialProvider>().sendMessage(
+      myName: auth.user?.displayName ?? 'Me',
+      myPhoto: auth.user?.photoUrl ?? '',
+      peer: picked,
+      text: text,
+    );
+  }
+
+  Future<String?> _promptMessage(BuildContext context) {
+    final controller = TextEditingController();
+    return showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF0f1d17),
+        backgroundColor: SpotterfyTheme.surface,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        title: const Text('Create Jam Session', style: TextStyle(color: Colors.white)),
+        title: Text('Message', style: TextStyle(color: SpotterfyTheme.text)),
         content: TextField(
-          controller: nameController,
-          style: const TextStyle(color: Colors.white),
+          controller: controller,
+          autofocus: true,
+          style: TextStyle(color: SpotterfyTheme.text),
           decoration: InputDecoration(
-            hintText: 'Session name',
-            hintStyle: const TextStyle(color: Color(0xFFa1a1aa)),
+            hintText: 'Type a message',
+            hintStyle: TextStyle(color: SpotterfyTheme.mutedDark),
             filled: true,
-            fillColor: const Color(0xFF0a1410),
-            border: OutlineInputBorder(borderRadius: BorderRadius.circular(8), borderSide: BorderSide.none),
+            fillColor: SpotterfyTheme.fill,
+            border: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(8),
+              borderSide: BorderSide.none,
+            ),
           ),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel', style: TextStyle(color: Color(0xFFa1a1aa))),
+            child: Text(
+              'Cancel',
+              style: TextStyle(color: SpotterfyTheme.mutedDark),
+            ),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, controller.text.trim()),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: SpotterfyTheme.primaryDark,
+              foregroundColor: SpotterfyTheme.onAccent,
+              elevation: 5,
+              shadowColor: SpotterfyTheme.primary.withValues(alpha: 0.5),
+            ),
+            child: const Text('Send'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Creates a jam. When launched from a friend row the session is named for
+  /// that friend and they're invited immediately; from the app bar it opens a
+  /// picker of friends.
+  void _createSession(BuildContext context, {SocialUser? withFriend}) {
+    if (withFriend != null) {
+      _showJamDialog(
+        context,
+        initialName: 'Jam with ${withFriend.displayName}',
+        invite: [withFriend.uid],
+      );
+      return;
+    }
+    _showFriendPicker(context);
+  }
+
+  /// Multi-select friend picker for the app-bar "new jam" action.
+  Future<void> _showFriendPicker(BuildContext context) async {
+    final uid = context.read<SocialProvider>().uid;
+    if (uid == null) return;
+    final friends = await _friendsOrEmpty(uid);
+    if (!context.mounted) return;
+
+    if (friends.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Add a friend first — jams are with friends'),
+        ),
+      );
+      return;
+    }
+
+    final picked = await showModalBottomSheet<List<SocialUser>>(
+      context: context,
+      // Above the mini player: the sheet is opened on a tab navigator, which
+      // the mini player is drawn over.
+      useRootNavigator: true,
+      backgroundColor: SpotterfyTheme.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (sheetCtx) => _FriendPicker(friends: friends),
+    );
+    if (picked == null || picked.isEmpty || !context.mounted) return;
+
+    final names = picked.map((f) => f.displayName).toList();
+    final initial = names.length == 1
+        ? 'Jam with ${names.first}'
+        : 'Jam with ${names.take(2).join(', ')}${names.length > 2 ? ' +${names.length - 2}' : ''}';
+    _showJamDialog(
+      context,
+      initialName: initial,
+      invite: picked.map((f) => f.uid).toList(),
+    );
+  }
+
+  void _showJamDialog(
+    BuildContext context, {
+    String initialName = '',
+    List<String> invite = const [],
+  }) {
+    final nameController = TextEditingController(text: initialName);
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: SpotterfyTheme.surface,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: Text(
+          'Create Jam Session',
+          style: TextStyle(color: SpotterfyTheme.text),
+        ),
+        content: TextField(
+          controller: nameController,
+          style: TextStyle(color: SpotterfyTheme.text),
+          decoration: InputDecoration(
+            hintText: 'Session name',
+            hintStyle: TextStyle(color: SpotterfyTheme.mutedDark),
+            filled: true,
+            fillColor: SpotterfyTheme.fill,
+            border: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(8),
+              borderSide: BorderSide.none,
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: Text(
+              'Cancel',
+              style: TextStyle(color: SpotterfyTheme.mutedDark),
+            ),
           ),
           ElevatedButton(
             onPressed: () async {
               final auth = context.read<AuthProvider>();
               final jam = context.read<JamProvider>();
               final playlistProv = context.read<PlaylistProvider>();
-              if (auth.user == null || nameController.text.isEmpty) return;
-              final tracks = playlistProv.currentPlaylist?.tracks ?? [];
-              await jam.createSession(auth.user!.uid, nameController.text, tracks);
-              if (context.mounted) Navigator.pop(ctx);
+              final name = nameController.text.trim();
+              if (auth.user == null || name.isEmpty) return;
+              // One jam at a time: refuse rather than orphan the current session.
+              if (jam.inJam) {
+                if (ctx.mounted) Navigator.pop(ctx);
+                if (context.mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('You are already in a jam')),
+                  );
+                }
+                return;
+              }
+              final tracks = playlistProv.currentPlaylist?.tracks ?? const [];
+              try {
+                await jam.createSession(
+                  auth.user!.uid,
+                  name,
+                  tracks,
+                  invite: invite,
+                );
+              } on StateError catch (e) {
+                if (context.mounted) {
+                  ScaffoldMessenger.of(
+                    context,
+                  ).showSnackBar(SnackBar(content: Text('$e')));
+                }
+                return;
+              }
+              if (ctx.mounted) Navigator.pop(ctx);
+              if (context.mounted) showJamSessionSheet(context);
             },
             style: ElevatedButton.styleFrom(
-              backgroundColor: const Color(0xFF10b981), foregroundColor: Colors.white,
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+              backgroundColor: SpotterfyTheme.primaryDark,
+              foregroundColor: SpotterfyTheme.onAccent,
+              elevation: 5,
+              shadowColor: SpotterfyTheme.primary.withValues(alpha: 0.5),
+              minimumSize: const Size(0, 44),
+              padding: const EdgeInsets.symmetric(horizontal: 20),
+              shape: const StadiumBorder(),
+              textStyle: const TextStyle(fontWeight: FontWeight.w700),
             ),
             child: const Text('Create'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Multi-select friend picker for starting a jam.
+///
+/// Returns the chosen friends, or null if dismissed. Multi-select because a jam
+/// is a group thing: the creator picks everyone up front rather than hoping they
+/// find the session in the live list.
+class _FriendPicker extends StatefulWidget {
+  final List<SocialUser> friends;
+
+  const _FriendPicker({required this.friends});
+
+  @override
+  State<_FriendPicker> createState() => _FriendPickerState();
+}
+
+class _FriendPickerState extends State<_FriendPicker> {
+  final Set<String> _selected = {};
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 18, 20, 4),
+            child: Text(
+              'Who is in this jam?',
+              style: TextStyle(
+                color: SpotterfyTheme.text,
+                fontSize: 17,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ),
+          Flexible(
+            child: ListView.builder(
+              shrinkWrap: true,
+              itemCount: widget.friends.length,
+              itemBuilder: (_, i) {
+                final f = widget.friends[i];
+                final on = _selected.contains(f.uid);
+                return ListTile(
+                  leading: PresenceAvatar(
+                    uid: f.uid,
+                    photoUrl: f.photoUrl,
+                    radius: 20,
+                  ),
+                  title: Text(
+                    f.displayName,
+                    style: TextStyle(color: SpotterfyTheme.text),
+                  ),
+                  trailing: Icon(
+                    on ? Icons.check_circle : Icons.radio_button_unchecked,
+                    color: on ? SpotterfyTheme.primary : SpotterfyTheme.muted,
+                  ),
+                  onTap: () => setState(() {
+                    if (on) {
+                      _selected.remove(f.uid);
+                    } else {
+                      _selected.add(f.uid);
+                    }
+                  }),
+                );
+              },
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 8, 20, 16),
+            child: SizedBox(
+              width: double.infinity,
+              child: ElevatedButton(
+                onPressed: _selected.isEmpty
+                    ? null
+                    : () => Navigator.pop(
+                        context,
+                        widget.friends
+                            .where((f) => _selected.contains(f.uid))
+                            .toList(),
+                      ),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: SpotterfyTheme.primaryDark,
+                  foregroundColor: SpotterfyTheme.onAccent,
+                  elevation: 5,
+                  shadowColor: SpotterfyTheme.primary.withValues(alpha: 0.5),
+                  minimumSize: const Size.fromHeight(46),
+                  shape: const StadiumBorder(),
+                  textStyle: const TextStyle(fontWeight: FontWeight.w700),
+                ),
+                child: Text(
+                  _selected.isEmpty
+                      ? 'Select friends'
+                      : 'Add ${_selected.length} '
+                            '${_selected.length == 1 ? 'friend' : 'friends'}',
+                ),
+              ),
+            ),
           ),
         ],
       ),

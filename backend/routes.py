@@ -30,6 +30,7 @@ from utils import (
     open_audio_stream,
     search_youtube_tracks,
     warp_proxy_status,
+    _best_thumbnail_url,
     _youtube_extractor_args,
     _get_proxy_for_requests,
     _get_proxy_for_ytdlp,
@@ -39,6 +40,12 @@ routes = Blueprint("routes", __name__)
 
 # Match the server's 6-thread budget by default. Override with THREADS.
 TRACK_WORKERS = max(1, int(os.environ.get("THREADS", "6")))
+
+# Published app version. Bump on release; the Android build reads the same
+# string for its Settings row so the two can be compared server-side.
+APP_VERSION = "1.0.0"
+APP_VERSION_LABEL = "Beta"
+APP_DOWNLOAD_URL = "https://github.com/vervoortkobe/spotify-downloader/releases"
 
 
 @routes.after_request
@@ -91,13 +98,13 @@ def _run_scrape_job(input_url, service, progress_job_id):
             _, url_type, item_id = detect_url_service(input_url)
 
         if not service:
-            scrape_job_progress[progress_job_id].update({'total': 0, 'completed': 0, 'status': 'error'})
             scrape_job_results[progress_job_id] = {'error': 'Unsupported URL'}
+            scrape_job_progress[progress_job_id].update({'total': 0, 'completed': 0, 'status': 'error'})
             return
 
         if not url_type or not item_id:
-            scrape_job_progress[progress_job_id].update({'total': 0, 'completed': 0, 'status': 'error'})
             scrape_job_results[progress_job_id] = {'error': 'Could not parse URL'}
+            scrape_job_progress[progress_job_id].update({'total': 0, 'completed': 0, 'status': 'error'})
             return
 
         scrape_job_progress[progress_job_id].update({'status': 'scraping'})
@@ -119,15 +126,29 @@ def _run_scrape_job(input_url, service, progress_job_id):
                     "releaseDate": track.release_date or "",
                     "downloadLink": "",
                     "sourceUrl": yt_url,
+                    # The client shows this in the mini player, queue and
+                    # playlist rows, so it has to travel with the track.
+                    "durationMs": int(track.duration_ms or 0),
                 })
                 playlist_name = f"{track.title} - {track.artists}"
             else:
                 metadata = client.get_playlist_metadata(item_id)
                 playlist_name = f"{metadata.name} - {metadata.owner or 'Unknown'}"
+
+                # Set total early from metadata so the frontend can show
+                # meaningful progress from the start, even before all tracks
+                # are fetched.
+                expected_total = metadata.track_count or 0
+                scrape_job_progress[progress_job_id].update({'total': expected_total, 'completed': 0})
+                print(f"[Scrape] Job {progress_job_id} expecting {expected_total} Spotify tracks", flush=True)
+
                 raw_tracks = list(client.iter_playlist_tracks(item_id))
 
-                scrape_job_progress[progress_job_id].update({'total': len(raw_tracks), 'completed': 0})
-                print(f"[Scrape] Job {progress_job_id} scraping {len(raw_tracks)} Spotify tracks", flush=True)
+                # Update total to actual count if different from metadata
+                actual_total = len(raw_tracks)
+                if actual_total != expected_total:
+                    print(f"[Scrape] Job {progress_job_id} metadata said {expected_total}, got {actual_total}", flush=True)
+                    scrape_job_progress[progress_job_id]['total'] = actual_total
 
                 def process_track(track, index, total):
                     print(
@@ -144,6 +165,8 @@ def _run_scrape_job(input_url, service, progress_job_id):
                         "releaseDate": track.release_date or "",
                         "downloadLink": "",
                         "sourceUrl": yt_url,
+                        # See above: needed for lengths in the client.
+                        "durationMs": int(track.duration_ms or 0),
                     }
 
                 progress_lock = threading.Lock()
@@ -178,32 +201,46 @@ def _run_scrape_job(input_url, service, progress_job_id):
         elif service in ("youtube", "soundcloud"):
             playlist_name, tracks = _scrape_external(input_url, service, url_type, progress_job_id)
         else:
-            scrape_job_progress[progress_job_id].update({'status': 'error'})
             scrape_job_results[progress_job_id] = {'error': f'Unsupported service: {service}'}
+            scrape_job_progress[progress_job_id].update({'status': 'error'})
             return
 
         gc.collect()
 
         print(f"[Scrape] Job {progress_job_id} fetched \"{playlist_name}\" with {len(tracks)} tracks", flush=True)
 
-        scrape_job_progress[progress_job_id].update({'total': len(tracks), 'completed': len(tracks), 'current': len(tracks), 'status': 'complete'})
+        # Send back the canonical entity URL so the client stores a stable id
+        # (shared short links like /s/<code> would otherwise be the key).
+        canonical_url = ""
+        if service == "spotify" and url_type in ("track", "playlist") and item_id:
+            canonical_url = f"https://open.spotify.com/{url_type}/{item_id}"
+
+        # Publish the result BEFORE flipping the status to complete. A client
+        # watches /scrape-progress and fetches /scrape-result the moment it sees
+        # "complete"; if the status flipped first there is a window where the
+        # progress says finished but the result is still missing, and the client
+        # reports a failure even though the backend succeeded.
         scrape_job_results[progress_job_id] = {
             'playlistName': playlist_name,
             'tracks': tracks,
+            'canonicalUrl': canonical_url,
         }
+        scrape_job_progress[progress_job_id].update({'total': len(tracks), 'completed': len(tracks), 'current': len(tracks), 'status': 'complete'})
 
     except SpotifyDownAPIError as e:
         print(f"[Scrape] Job {progress_job_id} Spotify API error: {e}", flush=True)
+        # Same ordering rule as the success path: make the error readable before
+        # the poller can observe the terminal status.
+        scrape_job_results[progress_job_id] = {'error': f'Spotify API error: {e}'}
         if progress_job_id in scrape_job_progress:
             scrape_job_progress[progress_job_id]['status'] = 'error'
-        scrape_job_results[progress_job_id] = {'error': f'Spotify API error: {e}'}
     except Exception as e:
         print(f"[Scrape] Job {progress_job_id} failed: {e}", flush=True)
         import traceback
         traceback.print_exc()
+        scrape_job_results[progress_job_id] = {'error': str(e)}
         if progress_job_id in scrape_job_progress:
             scrape_job_progress[progress_job_id]['status'] = 'error'
-        scrape_job_results[progress_job_id] = {'error': str(e)}
 
 
 @routes.route("/api/scrape-result/<job_id>", methods=["GET"])
@@ -247,6 +284,21 @@ def get_progress(track_id):
     if track_id == "all":
         return jsonify(progress_store)
     return jsonify({"progress": progress_store.get(track_id, 0)})
+
+
+@routes.route("/api/app-version", methods=["GET"])
+def app_version():
+    """Latest published version, so the app's "Check for updates" can compare.
+
+    Bump APP_VERSION whenever a release ships. The client compares it against
+    its own build and reports whether an update is available.
+    """
+    return jsonify({
+        "version": APP_VERSION,
+        "label": APP_VERSION_LABEL,
+        "notes": "Bug fixes and performance improvements.",
+        "url": APP_DOWNLOAD_URL,
+    })
 
 
 @routes.route("/api/search-tracks", methods=["GET", "POST"])

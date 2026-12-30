@@ -26,7 +26,7 @@ import { ScrollArea } from "@/components/ui/scroll-area"
 import { toast, Toaster } from "react-hot-toast"
 import Image from "next/image"
 import type { Track, ServiceTheme } from "@/lib/types"
-import { API_URL, refreshApiUrl } from "@/lib/api"
+import { API_URL, refreshApiUrl, apiFetch } from "@/lib/api"
 import { serviceTheme, serviceLabels, serviceIcons, detectServiceFromUrl } from "@/lib/themes"
 
 type RoadmapVersion = {
@@ -166,25 +166,28 @@ export default function SpotifyDownloaderApp({ initialJobId }: { initialJobId?: 
   useEffect(() => {
     refreshApiUrl()
 
-    const checkHealth = async () => {
+    const checkStatus = async () => {
       console.log(`[Health] Polling backend health at ${API_URL}/api/health...`)
       try {
         const controller = new AbortController()
         const timeoutId = setTimeout(() => controller.abort(), 4000)
-        const res = await fetch(`${API_URL}/api/health`, { signal: controller.signal })
+        const res = await apiFetch(`${API_URL}/api/health`, { signal: controller.signal })
         clearTimeout(timeoutId)
         if (res.ok) {
           const data = await res.json()
           if (data.online) {
             setBackendOnline(true)
+            setWarpConnected(data.warp?.connected ?? false)
             console.log("[Health] Backend is online!")
             return
           }
         }
         setBackendOnline(false)
+        setWarpConnected(false)
         console.log("[Health] Backend returned non-OK status or not online.")
       } catch (e: any) {
         setBackendOnline(false)
+        setWarpConnected(false)
         if (e?.name === "AbortError") {
           console.warn("[Health] Health check request timed out.")
         } else {
@@ -193,28 +196,10 @@ export default function SpotifyDownloaderApp({ initialJobId }: { initialJobId?: 
       }
     }
 
-    const checkWarp = async () => {
-      try {
-        const controller = new AbortController()
-        const timeoutId = setTimeout(() => controller.abort(), 4000)
-        const res = await fetch(`${API_URL}/api/warp-status`, { signal: controller.signal })
-        clearTimeout(timeoutId)
-        if (res.ok) {
-          const data = await res.json()
-          setWarpConnected(data.connected)
-        } else {
-          setWarpConnected(false)
-        }
-      } catch {
-        setWarpConnected(false)
-      }
-    }
+    checkStatus()
 
-    checkHealth()
-    checkWarp()
-
-    const warpInterval = setInterval(checkWarp, 30000)
-    return () => clearInterval(warpInterval)
+    const statusInterval = setInterval(checkStatus, 30000)
+    return () => clearInterval(statusInterval)
   }, [])
 
   // Debounced YouTube search-as-you-type (stale requests are aborted/ignored)
@@ -238,7 +223,7 @@ export default function SpotifyDownloaderApp({ initialJobId }: { initialJobId?: 
       const controller = new AbortController()
       ytSearchAbortRef.current = controller
       try {
-        const res = await fetch(
+        const res = await apiFetch(
           `${API_URL}/api/search-tracks?q=${encodeURIComponent(query)}&limit=15`,
           { signal: controller.signal }
         )
@@ -374,8 +359,10 @@ export default function SpotifyDownloaderApp({ initialJobId }: { initialJobId?: 
 
       const progressInterval = setInterval(async () => {
         try {
-          const res = await fetch(`${API_URL}/api/scrape-progress/${jobId}`)
+          const res = await apiFetch(`${API_URL}/api/scrape-progress/${jobId}`)
+          if (res.status === 429) return // rate-limited: skip this tick, keep polling
           if (!res.ok) {
+            if (res.status !== 404) return // transient error: skip this tick, keep polling
             clearInterval(progressInterval)
             if (fetchTimerRef.current) {
               clearInterval(fetchTimerRef.current)
@@ -400,11 +387,17 @@ export default function SpotifyDownloaderApp({ initialJobId }: { initialJobId?: 
               clearInterval(fetchTimerRef.current)
               fetchTimerRef.current = null
             }
-            const resultRes = await fetch(`${API_URL}/api/scrape-result/${jobId}`)
+            const resultRes = await apiFetch(`${API_URL}/api/scrape-result/${jobId}`)
             if (!resultRes.ok) throw new Error("Failed to fetch scrape result")
             const resultData = await resultRes.json()
 
             setPlaylistName(resultData.playlistName || "Playlist")
+            // Spotify share links (open.spotify.com/s/<code>) resolve to a real
+            // playlist URL server-side; swap it in so the input, the refresh
+            // button and any later re-fetch all use the canonical link.
+            if (resultData.canonicalUrl) {
+              setPlaylistLink(resultData.canonicalUrl)
+            }
             const processedTracks: Track[] = resultData.tracks || []
             setTracks(processedTracks)
             setTotalSongs(processedTracks.length)
@@ -428,7 +421,7 @@ export default function SpotifyDownloaderApp({ initialJobId }: { initialJobId?: 
               clearInterval(fetchTimerRef.current)
               fetchTimerRef.current = null
             }
-            const errorResult = await fetch(`${API_URL}/api/scrape-result/${jobId}`).catch(
+            const errorResult = await apiFetch(`${API_URL}/api/scrape-result/${jobId}`).catch(
               () => null
             )
             const errMsg = errorResult?.ok ? (await errorResult.json()).error : "Scraping failed"
@@ -567,7 +560,7 @@ export default function SpotifyDownloaderApp({ initialJobId }: { initialJobId?: 
     setActiveAbortController(null)
 
     try {
-      await fetch(`${API_URL}/api/cancel-track/${trackId}`, { method: "POST" })
+      await apiFetch(`${API_URL}/api/cancel-track/${trackId}`, { method: "POST" })
     } catch (e) {
       console.error("Failed to notify backend about track cancellation", e)
     }
@@ -613,7 +606,7 @@ export default function SpotifyDownloaderApp({ initialJobId }: { initialJobId?: 
     }
     setIsResolvingUrl(true)
     try {
-      const res = await fetch(`${API_URL}/api/resolve-youtube-url`, {
+      const res = await apiFetch(`${API_URL}/api/resolve-youtube-url`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ youtubeUrl: url }),
@@ -680,7 +673,7 @@ export default function SpotifyDownloaderApp({ initialJobId }: { initialJobId?: 
         ? `${API_URL}/api/stream?source_url=${encodeURIComponent(sourceUrl)}`
         : `${API_URL}/api/stream`
 
-      const checkResp = await fetch(streamUrl, { method: "GET", headers: { Range: "bytes=0-0" } })
+      const checkResp = await apiFetch(streamUrl, { method: "GET", headers: { Range: "bytes=0-0" } })
       if (!checkResp.ok) {
         let errMsg = `Stream error (HTTP ${checkResp.status})`
         try {
@@ -799,7 +792,7 @@ export default function SpotifyDownloaderApp({ initialJobId }: { initialJobId?: 
       if (!activePlaylistJobId) {
         return
       }
-      await fetch(`${API_URL}/api/cancel-playlist/${activePlaylistJobId}`, { method: "POST" })
+      await apiFetch(`${API_URL}/api/cancel-playlist/${activePlaylistJobId}`, { method: "POST" })
       toast.success("Playlist download cancelled", { id: "download-toast" })
     } catch (e) {
       console.error("Failed to notify backend about playlist cancellation", e)
@@ -819,7 +812,7 @@ export default function SpotifyDownloaderApp({ initialJobId }: { initialJobId?: 
       clearTrackProgressInterval()
       trackProgressIntervalRef.current = setInterval(async () => {
         try {
-          const res = await fetch(`${API_URL}/api/progress/${track.id}`)
+          const res = await apiFetch(`${API_URL}/api/progress/${track.id}`)
           if (res.ok) {
             const data = await res.json()
             setTrackProgress((prev) => ({ ...prev, [track.id]: data.progress || 0 }))
@@ -828,7 +821,7 @@ export default function SpotifyDownloaderApp({ initialJobId }: { initialJobId?: 
       }, 500)
 
       const sourceUrl = urlOverrides[track.id] || track.sourceUrl || ""
-      const response = await fetch(`${API_URL}/api/download-track`, {
+      const response = await apiFetch(`${API_URL}/api/download-track`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ...track, sourceUrl }),
@@ -872,7 +865,7 @@ export default function SpotifyDownloaderApp({ initialJobId }: { initialJobId?: 
       clearTrackProgressInterval()
 
       if (err.name === "AbortError" || trackCancelRequestedRef.current.has(track.id)) {
-        fetch(`${API_URL}/api/cancel-track/${track.id}`, { method: "POST" }).catch(() => {})
+        apiFetch(`${API_URL}/api/cancel-track/${track.id}`, { method: "POST" }).catch(() => {})
         toast(`Cancelled: ${track.title}`, { icon: <X className="h-4 w-4 text-zinc-400" /> })
         setTrackProgress((prev) => {
           const newState = { ...prev }
@@ -928,7 +921,7 @@ export default function SpotifyDownloaderApp({ initialJobId }: { initialJobId?: 
           setActiveAbortController(controller)
 
           const sourceUrl = urlOverrides[track.id] || track.sourceUrl || ""
-          const response = await fetch(`${API_URL}/api/download-track`, {
+          const response = await apiFetch(`${API_URL}/api/download-track`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ ...track, sourceUrl }),
@@ -959,7 +952,7 @@ export default function SpotifyDownloaderApp({ initialJobId }: { initialJobId?: 
           window.URL.revokeObjectURL(url)
         } catch (err: any) {
           if (err.name === "AbortError" || trackCancelRequestedRef.current.has(track.id)) {
-            fetch(`${API_URL}/api/cancel-track/${track.id}`, { method: "POST" }).catch(() => {})
+            apiFetch(`${API_URL}/api/cancel-track/${track.id}`, { method: "POST" }).catch(() => {})
             toast(`Cancelled: ${track.title}`, { icon: <X className="h-4 w-4 text-zinc-400" /> })
             setTrackProgress((prev) => {
               const newState = { ...prev }
@@ -1027,7 +1020,7 @@ export default function SpotifyDownloaderApp({ initialJobId }: { initialJobId?: 
       clearPlaylistProgressInterval()
       playlistProgressIntervalRef.current = setInterval(async () => {
         try {
-          const res = await fetch(`${API_URL}/api/progress/all`)
+          const res = await apiFetch(`${API_URL}/api/progress/all`)
           if (res.ok) {
             const data = await res.json()
             setTrackProgress((prev) => {
@@ -1044,7 +1037,7 @@ export default function SpotifyDownloaderApp({ initialJobId }: { initialJobId?: 
         } catch (e) {}
       }, 1000)
 
-      const res = await fetch(`${API_URL}/api/download-playlist-zip`, {
+      const res = await apiFetch(`${API_URL}/api/download-playlist-zip`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1072,7 +1065,7 @@ export default function SpotifyDownloaderApp({ initialJobId }: { initialJobId?: 
       setActivePlaylistJobId(job_id)
 
       if (playlistCancelRequestedRef.current) {
-        await fetch(`${API_URL}/api/cancel-playlist/${job_id}`, { method: "POST" }).catch(() => {})
+        await apiFetch(`${API_URL}/api/cancel-playlist/${job_id}`, { method: "POST" }).catch(() => {})
         setTrackProgress({})
         setPlaylistDownloadProgress(0)
         toast.success("Playlist download cancelled", { id: "download-toast" })
@@ -1090,7 +1083,7 @@ export default function SpotifyDownloaderApp({ initialJobId }: { initialJobId?: 
         }
 
         try {
-          const statusRes = await fetch(`${API_URL}/api/job-status/${job_id}`, {
+          const statusRes = await apiFetch(`${API_URL}/api/job-status/${job_id}`, {
             signal: playlistStatusAbortRef.current?.signal,
           })
           if (!statusRes.ok) {
@@ -1201,7 +1194,7 @@ export default function SpotifyDownloaderApp({ initialJobId }: { initialJobId?: 
     }, 1000)
 
     try {
-      const startRes = await fetch(`${API_URL}/api/scrape-playlist`, {
+      const startRes = await apiFetch(`${API_URL}/api/scrape-playlist`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1238,7 +1231,7 @@ export default function SpotifyDownloaderApp({ initialJobId }: { initialJobId?: 
     toast.loading("Checking for playlist changes...", { id: "refresh-toast" })
 
     try {
-      const startRes = await fetch(`${API_URL}/api/scrape-playlist`, {
+      const startRes = await apiFetch(`${API_URL}/api/scrape-playlist`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1257,19 +1250,22 @@ export default function SpotifyDownloaderApp({ initialJobId }: { initialJobId?: 
 
     const checkInterval = setInterval(async () => {
       try {
-        const res = await fetch(`${API_URL}/api/scrape-progress/${progressJobId}`)
+        const res = await apiFetch(`${API_URL}/api/scrape-progress/${progressJobId}`)
         if (!res.ok) return
         const data = await res.json()
 
         if (data.status === "complete") {
           clearInterval(checkInterval)
-          const resultRes = await fetch(`${API_URL}/api/scrape-result/${progressJobId}`)
+          const resultRes = await apiFetch(`${API_URL}/api/scrape-result/${progressJobId}`)
           if (!resultRes.ok) throw new Error("Failed to fetch fresh tracks")
           const resultData = await resultRes.json()
           const newTracks: Track[] = resultData.tracks || []
 
           setTracks(newTracks)
           setPlaylistName(resultData.playlistName || playlistName)
+          if (resultData.canonicalUrl) {
+            setPlaylistLink(resultData.canonicalUrl)
+          }
           setTotalSongs(newTracks.length)
           setSongsDownloaded(newTracks.length)
           setIsRefreshing(false)
@@ -1423,9 +1419,9 @@ export default function SpotifyDownloaderApp({ initialJobId }: { initialJobId?: 
               <div
                 className={`pointer-events-none absolute right-0 top-full z-40 flex w-[min(22rem,calc(100vw-1.5rem))] flex-col rounded-2xl border border-[var(--clr-borderLight)] bg-[#020604]/40 p-4 pr-2 text-sm text-zinc-200 shadow-2xl shadow-black/70 backdrop-blur-[28px] transition-all duration-200 ${showRoadmap ? "pointer-events-auto translate-y-0 opacity-100" : "translate-y-1 opacity-0"}`}
               >
-                <div className="flex max-h-[28rem] flex-col">
-                  <ScrollArea type="always" className="h-[26rem] min-h-0 w-full">
-                    <div className="space-y-3 pr-5">
+                <div className="flex max-h-[28rem] min-h-0 flex-col">
+                  <ScrollArea type="auto" className="h-[26rem] max-h-[26rem] min-h-0 w-full">
+                    <div className="space-y-3 pr-3">
                       <div>
                         <p className="text-[var(--clr-primaryTextMuted)]/90 text-xs font-semibold uppercase tracking-[0.2em]">
                           Version Roadmap
@@ -1864,7 +1860,7 @@ export default function SpotifyDownloaderApp({ initialJobId }: { initialJobId?: 
                 )}
               </div>
 
-              <ScrollArea type="always" className="w-full flex-1">
+              <ScrollArea type="hover" className="w-full flex-1 min-h-0">
                 <div className="w-full space-y-1 p-2 pr-3 md:p-4 md:pr-4">
                   {tracks.map((track, idx) => (
                     <div
@@ -1949,9 +1945,9 @@ export default function SpotifyDownloaderApp({ initialJobId }: { initialJobId?: 
                                 />
                               </div>
                             ) : streamingTrackId === track.id && isPlaying ? (
-                              <Square className="h-5 w-5 fill-white text-white" />
+                              <Square className="h-4 w-4 fill-[var(--clr-primary)] text-[var(--clr-primary)] drop-shadow-[0_0_6px_var(--clr-glowRgba)]" />
                             ) : (
-                              <Play className="h-5 w-5 fill-white text-white" />
+                              <Play className="h-4 w-4 fill-[var(--clr-primary)] text-[var(--clr-primary)] drop-shadow-[0_0_6px_var(--clr-glowRgba)]" />
                             )}
                           </button>
                         </div>
@@ -1996,9 +1992,9 @@ export default function SpotifyDownloaderApp({ initialJobId }: { initialJobId?: 
                                 />
                               </div>
                             ) : streamingTrackId === track.id && isPlaying ? (
-                              <Square className="h-5 w-5 fill-white text-white" />
+                              <Square className="h-4 w-4 fill-[var(--clr-primary)] text-[var(--clr-primary)] drop-shadow-[0_0_6px_var(--clr-glowRgba)]" />
                             ) : (
-                              <Play className="h-5 w-5 fill-white text-white" />
+                              <Play className="h-4 w-4 fill-[var(--clr-primary)] text-[var(--clr-primary)] drop-shadow-[0_0_6px_var(--clr-glowRgba)]" />
                             )}
                           </button>
                         </div>
@@ -2145,7 +2141,7 @@ export default function SpotifyDownloaderApp({ initialJobId }: { initialJobId?: 
                           id={`stream-btn-${selectedTrack.id}`}
                           onClick={() => toggleStream(selectedTrack)}
                           disabled={isLoadingStream && streamingTrackId !== selectedTrack.id}
-                          className={`flex items-center gap-1.5 rounded-xl border px-3 py-2.5 text-sm font-semibold transition-all duration-300 hover:scale-105 active:scale-95 disabled:opacity-50 disabled:hover:scale-100 ${
+                          className={`flex items-center gap-1.5 rounded-xl border px-3 py-2.5 text-sm font-semibold transition-all duration-300 hover:scale-105 active:scale-95 disabled:opacity-50 disabled:hover:scale-100 shadow-[0_0_15px_var(--clr-glowRgba)] ${
                             streamingTrackId === selectedTrack.id
                               ? "bg-[var(--clr-primaryBg)]/70 hover:bg-[var(--clr-primaryDark)]/80 border-[var(--clr-primaryDark)] text-[var(--clr-primaryTextLight)]"
                               : "bg-[var(--clr-primaryBgLight)]/20 border-[var(--clr-border)] text-zinc-300 hover:bg-zinc-800/80 hover:text-white"

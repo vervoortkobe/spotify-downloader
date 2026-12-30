@@ -21,7 +21,18 @@ if [ ! -c /dev/net/tun ]; then
 fi
 
 echo "[WARP] Starting Cloudflare WARP daemon..."
-warp-svc &
+# WARP_SVC_LOGS toggles the warp-svc daemon output in the container log
+# (default off - the daemon is extremely chatty). Set to 1/true/on to stream
+# its logs (e.g. when debugging WARP itself).
+case "$(printf '%s' "${WARP_SVC_LOGS:-}" | tr '[:upper:]' '[:lower:]')" in
+  1|true|on|yes)
+    echo "[WARP] Daemon logging enabled"
+    warp-svc &
+    ;;
+  *)
+    warp-svc >/dev/null 2>&1 &
+    ;;
+esac
 WARP_PID=$!
 
 # Wait for the daemon to be ready

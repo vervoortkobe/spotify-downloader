@@ -19,18 +19,40 @@ dependencies:
   audioplayers: any
   path_provider: ^2.1.5
   cached_network_image: ^4.1.2
+  flutter_cache_manager: ^3.4.5
   shared_preferences: ^2.5.0
   share_plus: ^13.1.0
+  url_launcher: ^6.3.3
   flutter_svg: ^2.3.0
   flutter_local_notifications: ^23.2.0
+  connectivity_plus: ^7.3.1
+  just_audio: ^0.10.6
+  audio_service: ^0.18.19
+  audio_session: ^0.2.4
+  permission_handler: ^13.0.2
+  audio_metadata_reader: ^1.3.0
+  rxdart: ^0.28.0
 
+dependency_overrides:
+  audio_service:
+    path: packages/audio_service
 dev_dependencies:
   flutter_test:
     sdk: flutter
   flutter_lints: ^6.0.0
   flutter_launcher_icons: ^0.14.4
+  fake_cloud_firestore: ^4.5.0
+
+flutter_launcher_icons:
+  android: true
+  ios: true
+  image_path: "logo/spotterfy_black_bg.png"
+  adaptive_icon_background: "#090b0b"
+  adaptive_icon_foreground: "logo/spotterfy_black_bg.png"
+  remove_alpha_ios: true
 
 flutter:
   uses-material-design: true
   assets:
-    - assets/
+    - logo/spotterfy_black_bg.png
+    - assets/icon.svg

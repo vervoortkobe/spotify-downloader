@@ -1,43 +1,21 @@
 import 'package:flutter/material.dart';
-import 'package:flutter_svg/flutter_svg.dart';
 import 'package:provider/provider.dart';
 import 'package:spotterfy_app/providers/auth_provider.dart';
-import 'package:spotterfy_app/screens/home_screen.dart';
-import 'package:spotterfy_app/screens/approval_screen.dart';
-import 'package:spotterfy_app/screens/admin_screen.dart';
+import 'package:spotterfy_app/theme/app_theme.dart';
 
 class LoginScreen extends StatelessWidget {
   const LoginScreen({super.key});
 
   @override
   Widget build(BuildContext context) {
-    final auth = context.watch<AuthProvider>();
-
-    // Already logged in - redirect
-    if (!auth.isLoading && auth.isLoggedIn) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!context.mounted) return;
-        if (!auth.isApproved) {
-          Navigator.pushReplacement(
-            context,
-            MaterialPageRoute(builder: (_) => const ApprovalScreen()),
-          );
-        } else if (auth.isAdmin) {
-          Navigator.pushReplacement(
-            context,
-            MaterialPageRoute(builder: (_) => const AdminScreen()),
-          );
-        } else {
-          Navigator.pushReplacement(
-            context,
-            MaterialPageRoute(builder: (_) => const HomeScreen()),
-          );
-        }
-      });
-    }
-
+    // Routing is owned by the auth gate in the splash screen: it watches
+    // AuthProvider and swaps this screen out for onboarding / suspended / the
+    // app the moment the user is signed in. Navigating from here instead (as
+    // this screen used to) stacked a second MainScreen on top of the gate,
+    // bypassed onboarding, and tripped the duplicate-TabNavigator GlobalKey
+    // crash the gate was rewritten to avoid.
     return Scaffold(
-      backgroundColor: const Color(0xFF07110b),
+      backgroundColor: SpotterfyTheme.pageBackground,
       body: Stack(
         children: [
           CustomPaint(size: Size.infinite, painter: WavesPainter()),
@@ -47,12 +25,38 @@ class LoginScreen extends StatelessWidget {
               child: Column(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  SvgPicture.asset('assets/icon.svg', width: 88, height: 88),
+                  Container(
+                    width: 120,
+                    height: 120,
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(32),
+                      border: Border.all(
+                        color: SpotterfyTheme.primary,
+                        width: 3,
+                      ),
+                      boxShadow: [
+                        BoxShadow(
+                          color: SpotterfyTheme.primary.withValues(alpha: 0.35),
+                          blurRadius: 20,
+                          spreadRadius: 1,
+                        ),
+                      ],
+                    ),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(28),
+                      child: Image.asset(
+                        'logo/spotterfy_black_bg.png',
+                        width: 120,
+                        height: 120,
+                        fit: BoxFit.cover,
+                      ),
+                    ),
+                  ),
                   const SizedBox(height: 20),
                   Text(
                     'Spotterfy',
                     style: TextStyle(
-                      color: Colors.white,
+                      color: SpotterfyTheme.text,
                       fontSize: 36,
                       fontWeight: FontWeight.bold,
                     ),
@@ -61,7 +65,7 @@ class LoginScreen extends StatelessWidget {
                   Text(
                     'Download & stream your favorite music',
                     style: TextStyle(
-                      color: const Color(0xFFa1a1aa),
+                      color: SpotterfyTheme.mutedDark,
                       fontSize: 16,
                     ),
                     textAlign: TextAlign.center,
@@ -78,31 +82,7 @@ class LoginScreen extends StatelessWidget {
                               : () async {
                                   final success = await auth.signInWithGoogle();
                                   if (!context.mounted) return;
-                                  if (success) {
-                                    if (!auth.isApproved) {
-                                      Navigator.pushReplacement(
-                                        context,
-                                        MaterialPageRoute(
-                                          builder: (_) =>
-                                              const ApprovalScreen(),
-                                        ),
-                                      );
-                                    } else if (auth.isAdmin) {
-                                      Navigator.pushReplacement(
-                                        context,
-                                        MaterialPageRoute(
-                                          builder: (_) => const AdminScreen(),
-                                        ),
-                                      );
-                                    } else {
-                                      Navigator.pushReplacement(
-                                        context,
-                                        MaterialPageRoute(
-                                          builder: (_) => const HomeScreen(),
-                                        ),
-                                      );
-                                    }
-                                  } else {
+                                  if (!success) {
                                     ScaffoldMessenger.of(context).showSnackBar(
                                       const SnackBar(
                                         content: Text(
@@ -111,10 +91,13 @@ class LoginScreen extends StatelessWidget {
                                       ),
                                     );
                                   }
+                                  // On success the auth gate rebuilds and
+                                  // swaps this screen for the right
+                                  // destination (onboarding / suspended / app).
                                 },
                           style: ElevatedButton.styleFrom(
-                            backgroundColor: const Color(0xFF10b981),
-                            foregroundColor: Colors.white,
+                            backgroundColor: SpotterfyTheme.primary,
+                            foregroundColor: SpotterfyTheme.text,
                             shape: RoundedRectangleBorder(
                               borderRadius: BorderRadius.circular(16),
                             ),
@@ -126,7 +109,7 @@ class LoginScreen extends StatelessWidget {
                                   height: 24,
                                   child: CircularProgressIndicator(
                                     strokeWidth: 2,
-                                    color: Colors.white,
+                                    color: SpotterfyTheme.text,
                                   ),
                                 )
                               : Row(
@@ -165,8 +148,8 @@ class WavesPainter extends CustomPainter {
         begin: Alignment.topLeft,
         end: Alignment.bottomRight,
         colors: [
-          const Color(0xFF10b981).withValues(alpha: 0.15),
-          const Color(0xFF10b981).withValues(alpha: 0.0),
+          SpotterfyTheme.primary.withValues(alpha: 0.15),
+          SpotterfyTheme.primary.withValues(alpha: 0.0),
         ],
       ).createShader(Rect.fromLTWH(0, 0, size.width, size.height))
       ..style = PaintingStyle.fill;
