@@ -95,10 +95,22 @@ def warp_proxy_status(force: bool = False) -> dict:
     }
 
 
+_LOGGED_WARP_ACTIONS: set[str] = set()
+_LOGGED_WARP_ACTIONS_LOCK = threading.Lock()
+
+
 def _log_warp_context(action: str):
     # No network probe here: the actual request immediately following this
     # log goes through the WARP proxy anyway, and bare socket probes make the
     # WARP daemon emit "Socks greeting failed" warnings.
+    #
+    # Log once per action per process. Hot paths such as get_yt_info are called
+    # once per track during scraping/discover refresh, and logging the same
+    # proxy line thousands of times drowned out the useful request logs.
+    with _LOGGED_WARP_ACTIONS_LOCK:
+        if action in _LOGGED_WARP_ACTIONS:
+            return
+        _LOGGED_WARP_ACTIONS.add(action)
     print(f"[WARP Proxy] {action} - via {_get_proxy_url()}", flush=True)
 
 # YouTube search result cache: avoids re-searching the same track
@@ -361,6 +373,7 @@ def search_youtube_tracks(query: str, limit: int = 15) -> list[dict]:
             cutoff = time.time() - _SEARCH_CACHE_TTL
             for key in [k for k, v in _SEARCH_CACHE.items() if v[0] < cutoff]:
                 _SEARCH_CACHE.pop(key, None)
+    print(f"[Search] '{query}' (limit={limit}) -> {len(tracks)} results", flush=True)
     return tracks
 
 
@@ -417,7 +430,7 @@ def get_yt_info(track_title, artists):
         _yt_cache_set(track_title, artists, thumbnail, video_url)
         return thumbnail, video_url
     except Exception as e:
-        print(f"YT info fetch failed for {track_title}: {e}")
+        print(f"[YT] Info fetch failed for '{track_title}' - '{artists}': {e}", flush=True)
         return "", ""
 
 
@@ -719,9 +732,11 @@ def download_track_logic(track_id, track_title, artists, album, release_date, co
         elif d['status'] == 'finished':
             progress_store[track_id] = 90.0
 
+    # visionos first: yt-dlp's default client currently hands out googlevideo
+    # URLs that return 403 when fetched from WARP, while visionos works.
     download_strategies = [
-        _youtube_extractor_args(),
         {"youtube": {"player_client": ["visionos"]}},
+        _youtube_extractor_args(),
     ]
 
     info = None
@@ -731,11 +746,15 @@ def download_track_logic(track_id, track_title, artists, album, release_date, co
         for strat_idx, extractor_args in enumerate(download_strategies, 1):
             if final_path:
                 break
-            print(f"[Download] {track_title} - trying strategy {strat_idx}/{len(download_strategies)}", flush=True)
+            print(
+                f"[Download] {track_title} - trying strategy {strat_idx}/{len(download_strategies)}",
+                flush=True,
+            )
             base_opts = {
                 "format": "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
                 "noplaylist": True,
                 "quiet": True,
+                "no_warnings": True,
                 "outtmpl": output_template,
                 "progress_hooks": [yt_progress_hook],
                 "postprocessors": [
@@ -748,6 +767,7 @@ def download_track_logic(track_id, track_title, artists, album, release_date, co
                 "extractor_args": extractor_args,
                 "remote_components": ["ejs:github"],
                 "proxy": _get_proxy_for_ytdlp(),
+                "cachedir": False,
             }
             try:
                 info = _run_ytdl_once(source, base_opts, download=True)
@@ -773,7 +793,7 @@ def download_track_logic(track_id, track_title, artists, album, release_date, co
         if final_path is None:
             raise RuntimeError(_clean_ytdlp_error(last_error or RuntimeError("yt-dlp download failed")))
     except Exception as e:
-        print(f"YT Download failed for {track_title}: {e}")
+        print(f"[Download] Failed for {track_title} - {artists}: {e}", flush=True)
         progress_store[track_id] = -1.0
         return None
 
@@ -987,9 +1007,14 @@ def open_audio_stream(source, range_header=None, head_only=False):
             )
             _audio_cache_drop(key)
 
+        # visionos first: it currently gives playable googlevideo URLs through
+        # WARP, whereas yt-dlp's default client returns URLs that 403.
+        # mweb/android_vr are extra fallbacks in case YouTube rotates clients.
         strategies = [
-            _youtube_extractor_args(),
             {"youtube": {"player_client": ["visionos"]}},
+            _youtube_extractor_args(),
+            {"youtube": {"player_client": ["mweb"]}},
+            {"youtube": {"player_client": ["android_vr"]}},
         ]
         last_err = None
         for strat_idx, extractor_args in enumerate(strategies, 1):
@@ -1004,6 +1029,7 @@ def open_audio_stream(source, range_header=None, head_only=False):
                 "remote_components": ["ejs:github"],
                 "proxy": _get_proxy_for_ytdlp(),
                 "cachedir": False,
+                "logger": _QuietYTDLPLogger(),
             }
             try:
                 print(

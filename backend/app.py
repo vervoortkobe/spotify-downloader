@@ -98,6 +98,7 @@ def create_app():
 
     @app.before_request
     def _check_app_key_and_rate_limit():
+        _g._req_start = _time.time()
         path = _req.path or ""
         # Only protect /api/* and not exempt
         if not path.startswith("/api/"):
@@ -148,6 +149,33 @@ def create_app():
         try:
             if hasattr(_g, "_rl_remaining"):
                 resp.headers["X-RateLimit-Remaining"] = str(_g._rl_remaining)
+        except Exception:
+            pass
+        return resp
+
+    # One concise line per meaningful API action (search/play/download/scrape).
+    # Polling endpoints are skipped so they don't drown the log.
+    _LOG_SKIP_SUBSTRINGS = (
+        "/api/progress",
+        "/api/health",
+        "/api/warp-status",
+        "/api/job-status",
+        "/api/app-version",
+    )
+
+    @app.after_request
+    def _log_api_request(resp):
+        try:
+            path = _req.path or ""
+            if path.startswith("/api/") and not any(
+                s in path for s in _LOG_SKIP_SUBSTRINGS
+            ):
+                started = getattr(_g, "_req_start", None)
+                elapsed_ms = int((_time.time() - started) * 1000) if started else 0
+                print(
+                    f"[HTTP] {_req.method} {path} -> {resp.status_code} ({elapsed_ms}ms)",
+                    flush=True,
+                )
         except Exception:
             pass
         return resp

@@ -371,7 +371,7 @@ def resolve_youtube_url():
         })
 
     except Exception as e:
-        print(f"resolve-youtube-url error: {e}")
+        print(f"[Resolve] resolve-youtube-url failed: {e}", flush=True)
         return jsonify({"error": str(e)}), 500
 
 
@@ -459,7 +459,7 @@ def download_track():
         return res
 
     except Exception as e:
-        print(f"Error downloading track: {e}")
+        print(f"[Download] Failed: {e}", flush=True)
         return jsonify({"event": "error", "message": str(e)}), 500
 
 
@@ -487,7 +487,7 @@ def download_playlist_zip():
         return jsonify({"job_id": job_id})
 
     except Exception as e:
-        print(f"Error starting playlist job: {e}")
+        print(f"[Playlist] Failed to start download job: {e}", flush=True)
         return jsonify({"event": "error", "message": str(e)}), 500
 
 
@@ -524,7 +524,10 @@ def process_playlist_job(job_id, tracks, playlist_name):
                         shutil.move(final_path, user_friendly_name)
                 return track_title
             except Exception as track_e:
-                print(f"Error on track {track.get('title')}: {track_e}")
+                print(
+                    f"[Playlist] Job {job_id} track failed ({track.get('title')}): {track_e}",
+                    flush=True,
+                )
                 return track.get("title", "Unknown Title")
 
         completed_tracks = [0]
@@ -549,6 +552,7 @@ def process_playlist_job(job_id, tracks, playlist_name):
                     )
 
         if job_id in CANCELLED_PLAYLIST_JOBS:
+            print(f"[Playlist] Job {job_id} cancelled", flush=True)
             JOB_STORE[job_id] = {"status": "cancelled", "message": "Playlist download cancelled"}
             return
 
@@ -564,11 +568,13 @@ def process_playlist_job(job_id, tracks, playlist_name):
             final_zip_path = os.path.join(COMPLETED_JOBS_DIR, f"{job_id}.zip")
             shutil.move(zip_path, final_zip_path)
             JOB_STORE[job_id] = {"status": "completed", "path": final_zip_path, "filename": f"{safe_playlist_name}.zip"}
+            print(f"[Playlist] Job {job_id} completed: {safe_playlist_name}.zip ({total_tracks} tracks)", flush=True)
         else:
+            print(f"[Playlist] Job {job_id} failed to create ZIP", flush=True)
             JOB_STORE[job_id] = {"status": "error", "message": "Failed to create ZIP"}
 
     except Exception as e:
-        print(f"Playlist job {job_id} failed: {e}")
+        print(f"[Playlist] Job {job_id} failed: {e}", flush=True)
         JOB_STORE[job_id] = {"status": "error", "message": str(e)}
     finally:
         try:
@@ -603,9 +609,10 @@ def download_job(job_id):
             if job_id in JOB_STORE:
                 del JOB_STORE[job_id]
         except Exception as e:
-            print(f"Cleanup error: {e}")
+            print(f"[Playlist] Cleanup error for job {job_id}: {e}", flush=True)
         return response
 
+    print(f"[Playlist] Serving ZIP for job {job_id}", flush=True)
     return send_file(
         path,
         as_attachment=True,
@@ -693,6 +700,10 @@ def scrape_user_playlists():
         response = session.get(playlists_url, timeout=30)
 
         if response.status_code != 200:
+            print(
+                f"[ScrapeUser] Spotify profile {user_id} returned HTTP {response.status_code}",
+                flush=True,
+            )
             return jsonify({"error": "User not found or no public playlists"}), 404
 
         playlist_ids = set(re.findall(r'/playlist/([a-zA-Z0-9]+)', response.text))
@@ -714,9 +725,11 @@ def scrape_user_playlists():
             except Exception:
                 continue
 
+        print(f"[ScrapeUser] Fetched {len(results)} playlists for Spotify user {user_id}", flush=True)
         return jsonify({"playlists": results})
 
-    except requests.RequestException:
+    except requests.RequestException as e:
+        print(f"[ScrapeUser] Failed to fetch user playlists: {e}", flush=True)
         return jsonify({"error": "Failed to fetch user playlists"}), 502
     except Exception as e:
         return jsonify({"error": str(e)}), 500
