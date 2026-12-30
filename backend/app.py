@@ -99,6 +99,10 @@ def create_app():
     @app.before_request
     def _check_app_key_and_rate_limit():
         _g._req_start = _time.time()
+        # Browser CORS preflight requests never carry the custom app-key
+        # header; let Flask-CORS answer them instead of rejecting with 401.
+        if _req.method == "OPTIONS":
+            return None
         path = _req.path or ""
         # Only protect /api/* and not exempt
         if not path.startswith("/api/"):
@@ -167,7 +171,7 @@ def create_app():
     def _log_api_request(resp):
         try:
             path = _req.path or ""
-            if path.startswith("/api/") and not any(
+            if _req.method != "OPTIONS" and path.startswith("/api/") and not any(
                 s in path for s in _LOG_SKIP_SUBSTRINGS
             ):
                 started = getattr(_g, "_req_start", None)
