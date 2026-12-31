@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import hashlib
 import json
 import os
 import re
+import subprocess
+import tempfile
 import threading
 import time
 
@@ -171,6 +175,8 @@ class _QuietYTDLPLogger:
 def _clean_ytdlp_error(exc: Exception) -> str:
     message = str(exc)
     lowered = message.lower()
+    if "sign in to confirm your age" in lowered or "confirm your age" in lowered:
+        return "This YouTube video is age-restricted and requires sign-in."
     if "sign in to confirm you're not a bot" in lowered or "sign in to confirm you\u2019re not a bot" in lowered:
         return "YouTube blocked anonymous access for this video."
     if "http error 429" in lowered or "too many requests" in lowered:
@@ -248,13 +254,29 @@ def _is_direct_http_audio_url(fmt: dict) -> bool:
     return True
 
 
-def _pick_audio_format(formats):
+def _is_hls_audio_url(fmt: dict) -> bool:
+    url = str(fmt.get("url") or "")
+    if not url.lower().startswith(("http://", "https://")):
+        return False
+    protocol = str(fmt.get("protocol") or "").lower()
+    bare_url = url.split("?", 1)[0].lower()
+    if "m3u8" not in protocol and not bare_url.endswith(".m3u8"):
+        return False
+    acodec = str(fmt.get("acodec") or "").lower()
+    vcodec = str(fmt.get("vcodec") or "").lower()
+    has_audio = acodec not in ("", "none") or bool(fmt.get("abr") or fmt.get("tbr"))
+    return has_audio and vcodec in ("", "none")
+
+
+def _pick_audio_format(formats, allow_hls: bool = False):
     """Pick the best directly streamable audio format.
 
     Explicitly rejects storyboards/image-only entries (``sb*`` / ``mhtml``),
-    HLS/DASH manifests, and video-only formats. Audio-only HTTPS formats are
-    preferred; muxed formats are only a last resort and must actually contain
-    an audio codec.
+    and DASH manifests. HLS manifests are only accepted when ``allow_hls`` is
+    set (SoundCloud only exposes HLS audio; the caller downloads/remuxes it
+    through ffmpeg via WARP and serves a local seekable file). Audio-only
+    HTTPS formats are preferred; muxed formats are only a last resort and must
+    actually contain an audio codec.
     """
     candidates = []
     for order, fmt in enumerate(formats or []):
@@ -262,8 +284,12 @@ def _pick_audio_format(formats):
             continue
         if not fmt.get("url") or _is_storyboard_format(fmt):
             continue
+        is_hls = False
         if not _is_direct_http_audio_url(fmt):
-            continue
+            if allow_hls and _is_hls_audio_url(fmt):
+                is_hls = True
+            else:
+                continue
         ext = str(fmt.get("ext") or "").lower()
         vcodec = str(fmt.get("vcodec") or "").lower()
         acodec = str(fmt.get("acodec") or "").lower()
@@ -287,7 +313,7 @@ def _pick_audio_format(formats):
                 abr = value
                 break
         ext_rank = 2 if ext in ("m4a", "mp4", "mp3") else 1 if ext in ("webm", "ogg", "opus") else 0
-        score = (1 if is_audio_only else 0, ext_rank, abr, order)
+        score = (1 if is_audio_only else 0, 0 if is_hls else 1, ext_rank, abr, order)
         candidates.append((score, fmt))
 
     if not candidates:
@@ -447,26 +473,81 @@ def get_yt_info(track_title, artists):
         return cached
     try:
         _log_warp_context("get_yt_info")
-        search_query = f"ytsearch1:{track_title} {artists} audio"
+        query = f"{track_title} {artists} audio".strip()
         base_opts = {
             "quiet": True,
+            "no_warnings": True,
             "noplaylist": True,
             "skip_download": True,
             "extractor_args": _youtube_extractor_args(),
             "remote_components": ["ejs:github"],
             "proxy": _get_proxy_for_ytdlp(),
+            "cachedir": False,
+            "logger": _QuietYTDLPLogger(),
         }
-        info = extract_info(search_query, base_opts, download=False)
-        if 'entries' in info and info['entries']:
-            info = info['entries'][0]
 
-        video_id = info.get('id', '')
-        video_url = f"https://www.youtube.com/watch?v={video_id}" if video_id else ""
+        # Search flat first so an age-restricted/blocked top hit can be skipped
+        # for the next playable result instead of failing the whole track.
+        search_opts = dict(base_opts)
+        search_opts["extract_flat"] = "in_playlist"
+        search_info = extract_info(f"ytsearch8:{query}", search_opts, download=False)
+        entries = search_info.get("entries") or [] if isinstance(search_info, dict) else []
 
-        thumbnail = _best_thumbnail_url(info.get("thumbnails", []), info.get("thumbnail") or "")
+        candidates = []
+        loose_candidates = []
+        seen = set()
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            vid = str(entry.get("id") or "")
+            if not _YT_VIDEO_ID_RE.match(vid) or vid in seen:
+                continue
+            seen.add(vid)
+            if _is_song_search_result(entry):
+                candidates.append(entry)
+                continue
+            ie_key = entry.get("ie_key")
+            if ie_key and ie_key not in ("Youtube", "YoutubeIE"):
+                continue
+            live_status = str(entry.get("live_status") or "").lower()
+            if entry.get("is_live") or live_status in ("is_live", "is_upcoming", "post_live"):
+                continue
+            loose_candidates.append(entry)
+        if not candidates:
+            candidates = loose_candidates
 
-        _yt_cache_set(track_title, artists, thumbnail, video_url)
-        return thumbnail, video_url
+        for entry in candidates[:3]:
+            vid = entry.get("id")
+            if not vid:
+                continue
+            watch_url = f"https://www.youtube.com/watch?v={vid}"
+            try:
+                info = _run_ytdl_once(watch_url, base_opts, download=False)
+            except Exception as exc:
+                print(
+                    f"[YT] Skipping result {vid} for '{track_title}' - '{artists}': "
+                    f"{_clean_ytdlp_error(exc)}",
+                    flush=True,
+                )
+                continue
+            if not isinstance(info, dict):
+                continue
+            live_status = str(info.get("live_status") or "").lower()
+            if info.get("is_live") or live_status in ("is_live", "is_upcoming", "post_live"):
+                continue
+            video_id = info.get("id", vid)
+            video_url = f"https://www.youtube.com/watch?v={video_id}"
+            thumbnail = _best_thumbnail_url(
+                info.get("thumbnails", []),
+                info.get("thumbnail") or _best_thumbnail_url(entry.get("thumbnails", []), ""),
+            )
+            if not thumbnail:
+                thumbnail = f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
+            _yt_cache_set(track_title, artists, thumbnail, video_url)
+            return thumbnail, video_url
+
+        print(f"[YT] Info fetch failed for '{track_title}' - '{artists}': no playable result", flush=True)
+        return "", ""
     except Exception as e:
         print(f"[YT] Info fetch failed for '{track_title}' - '{artists}': {e}", flush=True)
         return "", ""
@@ -606,6 +687,144 @@ def detect_url_service(url):
     return None, None, None
 
 
+def _soundcloud_oembed_track(entry_url: str) -> dict:
+    """Fetch minimal SoundCloud track metadata (title/author/cover) via the
+    public oEmbed endpoint through WARP.
+
+    Some SoundCloud playlist entries only expose an api-v2 track URL; resolve
+    those through yt-dlp's SoundCloud extractor, which also yields the normal
+    webpage URL for playback/caching."""
+    if "api-v2.soundcloud.com/tracks/" in entry_url:
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "skip_download": True,
+            "proxy": _get_proxy_for_ytdlp(),
+            "cachedir": False,
+            "logger": _QuietYTDLPLogger(),
+        }
+        try:
+            info = _run_ytdl_once(entry_url, opts, download=False)
+            if isinstance(info, dict):
+                return {
+                    "title": info.get("title") or "",
+                    "author_name": info.get("uploader") or info.get("channel") or "",
+                    "thumbnail_url": info.get("thumbnail")
+                    or _best_thumbnail_url(info.get("thumbnails", []), ""),
+                    "duration": info.get("duration") or 0,
+                    "webpage_url": info.get("webpage_url") or "",
+                }
+        except Exception:
+            pass
+        return {}
+    try:
+        resp = requests.get(
+            "https://soundcloud.com/oembed",
+            params={"format": "json", "url": entry_url},
+            headers={"User-Agent": _DEFAULT_USER_AGENT},
+            proxies=_get_proxy_for_requests(),
+            timeout=15,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def _scrape_soundcloud_playlist_entries(entries, progress_job_id=None):
+    """SoundCloud's flat playlist entries only carry id/url; enrich them with
+    title, artist and artwork via oEmbed so playlists look/play correctly."""
+    workers = max(1, int(os.environ.get("THREADS", "6")))
+    valid = []
+    for index, entry in enumerate(entries or []):
+        if not isinstance(entry, dict):
+            continue
+        entry_url = entry.get("url") or entry.get("webpage_url") or ""
+        if not str(entry_url).startswith("http"):
+            continue
+        valid.append((index, entry, str(entry_url)))
+
+    total = len(entries or [])
+    if progress_job_id:
+        p = scrape_job_progress.get(progress_job_id)
+        if p:
+            p["total"] = total
+
+    tracks_by_index = {}
+    failed_meta = 0
+    completed = 0
+
+    def build_track(index, entry, entry_url, oembed):
+        nonlocal failed_meta
+        source_url = str(oembed.get("webpage_url") or entry_url).strip()
+        title = str(oembed.get("title") or entry.get("title") or "").strip()
+        artists = str(oembed.get("author_name") or entry.get("channel") or entry.get("uploader") or "").strip()
+        if not oembed:
+            failed_meta += 1
+        if artists and title.endswith(f" by {artists}"):
+            title = title[: -len(f" by {artists}")].strip()
+        if not title:
+            slug = source_url.rstrip("/").rsplit("/", 1)[-1]
+            title = re.sub(r"[-_]+", " ", slug).strip().title() or "Unknown Track"
+        thumbnail = (
+            str(oembed.get("thumbnail_url") or "").strip()
+            or _best_thumbnail_url(entry.get("thumbnails", []), entry.get("thumbnail", ""))
+        )
+        if not thumbnail:
+            thumbnails = entry.get("thumbnails", []) or []
+            if thumbnails and isinstance(thumbnails[-1], dict):
+                thumbnail = thumbnails[-1].get("url", "")
+        try:
+            duration_ms = int(float(entry.get("duration") or oembed.get("duration") or 0) * 1000)
+        except (TypeError, ValueError):
+            duration_ms = 0
+        tracks_by_index[index] = {
+            "id": entry.get("id") or source_url,
+            "title": title,
+            "artists": artists,
+            "album": "",
+            "cover": thumbnail,
+            "releaseDate": "",
+            "downloadLink": "",
+            "sourceUrl": source_url,
+            "durationMs": duration_ms,
+        }
+
+    if valid:
+        with ThreadPoolExecutor(max_workers=min(workers, len(valid))) as executor:
+            futures = {
+                executor.submit(_soundcloud_oembed_track, entry_url): (index, entry, entry_url)
+                for index, entry, entry_url in valid
+            }
+            for future in as_completed(futures):
+                index, entry, entry_url = futures[future]
+                try:
+                    oembed = future.result()
+                except Exception:
+                    oembed = {}
+                build_track(index, entry, entry_url, oembed or {})
+                completed += 1
+                if progress_job_id and (completed % 5 == 0 or completed == len(valid)):
+                    p = scrape_job_progress.get(progress_job_id)
+                    if p:
+                        p["completed"] = completed
+                        print(
+                            f"[Scrape] Job {progress_job_id} progress: {completed}/{total} tracks scraped",
+                            flush=True,
+                        )
+
+    if failed_meta:
+        print(
+            f"[Scrape] SoundCloud metadata fallback used for {failed_meta}/{len(valid)} playlist tracks",
+            flush=True,
+        )
+    return [tracks_by_index[i] for i in sorted(tracks_by_index)]
+
+
 def scrape_external_data(url, service, url_type, progress_job_id=None):
     is_flat = url_type == "playlist"
     base_opts = {
@@ -626,50 +845,53 @@ def scrape_external_data(url, service, url_type, progress_job_id=None):
         entries = info.get("entries", [])
         if progress_job_id:
             scrape_job_progress[progress_job_id] = {'total': len(entries), 'completed': 0, 'status': 'scraping'}
-        tracks = []
-        for i, entry in enumerate(entries):
-            if not entry:
-                continue
-            vid = entry.get("id", "")
-            entry_url = entry.get("url") or entry.get("webpage_url") or ""
-            if not entry_url and vid:
-                if service == "youtube":
-                    entry_url = f"https://www.youtube.com/watch?v={vid}"
-                elif service == "soundcloud":
-                    uploader = entry.get("uploader_id") or entry.get("channel_id") or ""
-                    slug = entry.get("title", "").lower().replace(" ", "-") if entry.get("title") else ""
-                    if uploader and slug:
-                        entry_url = f"https://soundcloud.com/{uploader}/{slug}"
+        if service == "soundcloud":
+            tracks = _scrape_soundcloud_playlist_entries(entries, progress_job_id)
+        else:
+            tracks = []
+            for i, entry in enumerate(entries):
+                if not entry:
+                    continue
+                vid = entry.get("id", "")
+                entry_url = entry.get("url") or entry.get("webpage_url") or ""
+                if not entry_url and vid:
+                    if service == "youtube":
+                        entry_url = f"https://www.youtube.com/watch?v={vid}"
+                    elif service == "soundcloud":
+                        uploader = entry.get("uploader_id") or entry.get("channel_id") or ""
+                        slug = entry.get("title", "").lower().replace(" ", "-") if entry.get("title") else ""
+                        if uploader and slug:
+                            entry_url = f"https://soundcloud.com/{uploader}/{slug}"
 
-            thumbnail = _best_thumbnail_url(entry.get("thumbnails", []), entry.get("thumbnail", ""))
-            if not thumbnail and service == "youtube" and vid:
-                thumbnail = f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
-            if not thumbnail and service == "soundcloud":
-                thumbnails = entry.get("thumbnails", [])
-                if thumbnails:
-                    thumbnail = thumbnails[-1].get("url", "")
+                thumbnail = _best_thumbnail_url(entry.get("thumbnails", []), entry.get("thumbnail", ""))
+                if not thumbnail and service == "youtube" and vid:
+                    thumbnail = f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+                if not thumbnail and service == "soundcloud":
+                    thumbnails = entry.get("thumbnails", [])
+                    if thumbnails:
+                        thumbnail = thumbnails[-1].get("url", "")
 
-            tracks.append({
-                "id": vid or entry_url,
-                "title": entry.get("title", "Unknown Track"),
-                "artists": entry.get("channel") or entry.get("uploader") or "",
-                "album": "",
-                "cover": thumbnail,
-                "releaseDate": "",
-                "downloadLink": "",
-                "sourceUrl": entry_url,
-                # Flat playlist entries usually have no duration, but include it
-                # when yt-dlp did resolve one so the client can show lengths.
-                "durationMs": int(entry.get("duration") or 0) * 1000,
-            })
-            if progress_job_id and (i % 5 == 0 or i == len(entries) - 1):
-                p = scrape_job_progress.get(progress_job_id)
-                if p:
-                    p['completed'] = len(tracks)
-                    print(
-                        f"[Scrape] Job {progress_job_id} progress: {p['completed']}/{p.get('total', len(entries))} tracks scraped",
-                        flush=True,
-                    )
+                tracks.append({
+                    "id": vid or entry_url,
+                    "title": entry.get("title", "Unknown Track"),
+                    "artists": entry.get("channel") or entry.get("uploader") or "",
+                    "album": "",
+                    "cover": thumbnail,
+                    "releaseDate": "",
+                    "downloadLink": "",
+                    "sourceUrl": entry_url,
+                    # Flat playlist entries usually have no duration, but include it
+                    # when yt-dlp did resolve one so the client can show lengths.
+                    "durationMs": int(entry.get("duration") or 0) * 1000,
+                })
+                if progress_job_id and (i % 5 == 0 or i == len(entries) - 1):
+                    p = scrape_job_progress.get(progress_job_id)
+                    if p:
+                        p['completed'] = len(tracks)
+                        print(
+                            f"[Scrape] Job {progress_job_id} progress: {p['completed']}/{p.get('total', len(entries))} tracks scraped",
+                            flush=True,
+                        )
         playlist_name = info.get("title", f"{service.title()} Playlist")
     else:
         vid = info.get("id", "")
@@ -1015,11 +1237,352 @@ def _open_upstream_audio(
     )
 
 
+_SOUNDCLOUD_CACHE_DIR = os.path.join(tempfile.gettempdir(), "spotterfy_soundcloud_cache")
+_SOUNDCLOUD_CACHE_TTL = 24 * 3600
+_SOUNDCLOUD_HOST_RE = re.compile(r"^https?://(?:[a-z0-9-]+\.)*soundcloud\.com/", re.I)
+
+
+def _is_soundcloud_source(source: str) -> bool:
+    return bool(_SOUNDCLOUD_HOST_RE.match((source or "").strip()))
+
+
+def _normalize_soundcloud_source(source: str) -> str:
+    text = re.sub(r"[?#].*$", "", (source or "").strip())
+    return text.rstrip("/").lower()
+
+
+def _soundcloud_cache_path(source: str) -> str:
+    key = hashlib.sha256(_normalize_soundcloud_source(source).encode("utf-8")).hexdigest()
+    return os.path.join(_SOUNDCLOUD_CACHE_DIR, f"{key}.m4a")
+
+
+def _soundcloud_cached_file(source: str):
+    path = _soundcloud_cache_path(source)
+    try:
+        if not os.path.isfile(path):
+            return None
+        if (time.time() - os.path.getmtime(path)) > _SOUNDCLOUD_CACHE_TTL:
+            os.remove(path)
+            return None
+        if os.path.getsize(path) <= 0:
+            return None
+        return path
+    except OSError:
+        return None
+
+
+def _serve_cached_audio_file(
+    path: str,
+    content_type: str,
+    range_header: str | None = None,
+    head_only: bool = False,
+    label: str = "",
+):
+    """Serve a local cached audio file with HTTP Range support."""
+    try:
+        size = os.path.getsize(path)
+    except OSError as exc:
+        return None, f"cached audio file unavailable: {exc}"
+    if size <= 0:
+        return None, "cached audio file is empty"
+
+    start = 0
+    end = size - 1
+    status = 200
+    if range_header:
+        match = re.match(r"^\s*bytes=(\d*)-(\d*)\s*$", range_header)
+        if match and (match.group(1) or match.group(2)):
+            if not match.group(1):
+                try:
+                    suffix = int(match.group(2))
+                except (TypeError, ValueError):
+                    suffix = 0
+                if suffix > 0:
+                    start = max(0, size - suffix)
+                    end = size - 1
+                    status = 206
+            else:
+                try:
+                    start = int(match.group(1))
+                    end = int(match.group(2)) if match.group(2) else size - 1
+                except (TypeError, ValueError):
+                    start, end = 0, size - 1
+                if start >= size or end < start:
+                    return (
+                        Response(
+                            b"",
+                            status=416,
+                            headers={
+                                "Content-Range": f"bytes */{size}",
+                                "Accept-Ranges": "bytes",
+                            },
+                        ),
+                        None,
+                    )
+                end = min(end, size - 1)
+                status = 206
+
+    length = end - start + 1
+    headers = {
+        "Content-Type": content_type,
+        "Accept-Ranges": "bytes",
+        "Content-Length": str(length),
+        "Cache-Control": "no-cache",
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges, Content-Type",
+    }
+    if status == 206:
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+
+    print(
+        f"[Stream] {label + ' ' if label else ''}SUCCESS: status={status} ct={content_type} length={length}",
+        flush=True,
+    )
+    if head_only:
+        return Response(b"", status=status, headers=headers), None
+
+    def generate():
+        with open(path, "rb") as fh:
+            fh.seek(start)
+            remaining = length
+            while remaining > 0:
+                chunk = fh.read(min(65536, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                yield chunk
+
+    return (
+        Response(
+            stream_with_context(generate()),
+            status=status,
+            headers=headers,
+            direct_passthrough=True,
+        ),
+        None,
+    )
+
+
+def _download_soundcloud_hls(fmt: dict, source: str):
+    """Download a SoundCloud HLS stream via ffmpeg through WARP into a local
+    seekable m4a file. SoundCloud only exposes HLS manifests, which browsers
+    and Flutter's audio player cannot seek/play reliably via a plain proxy."""
+    try:
+        os.makedirs(_SOUNDCLOUD_CACHE_DIR, exist_ok=True)
+    except OSError as exc:
+        return None, f"SoundCloud cache directory unavailable: {exc}"
+
+    final_path = _soundcloud_cache_path(source)
+    tmp_path = f"{final_path}.{os.getpid()}.{threading.get_ident()}.part"
+    acodec = str(fmt.get("acodec") or "").lower()
+    ext = str(fmt.get("ext") or "").lower()
+    if acodec.startswith("mp4a") or (ext in ("m4a", "mp4", "aac") and not acodec):
+        codec_args = ["-c:a", "copy"]
+    else:
+        codec_args = ["-c:a", "aac", "-b:a", "160k"]
+
+    proxy_url = _get_proxy_url()
+    env = os.environ.copy()
+    env.update({
+        "HTTP_PROXY": proxy_url,
+        "HTTPS_PROXY": proxy_url,
+        "http_proxy": proxy_url,
+        "https_proxy": proxy_url,
+    })
+    cmd = [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-y",
+        "-http_proxy",
+        proxy_url,
+        "-i",
+        fmt["url"],
+        "-vn",
+        *codec_args,
+        "-movflags",
+        "+faststart",
+        "-f",
+        "mp4",
+        tmp_path,
+    ]
+    started = time.time()
+    try:
+        print(
+            f"[Stream] SoundCloud HLS download via WARP: format={fmt.get('format_id')} ext={ext} ...",
+            flush=True,
+        )
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, env=env)
+    except Exception as exc:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        return None, f"SoundCloud HLS download failed: {exc}"
+
+    if proc.returncode != 0 or not os.path.exists(tmp_path) or os.path.getsize(tmp_path) == 0:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        err_lines = [line.strip() for line in (proc.stderr or "").splitlines() if line.strip()]
+        detail = err_lines[-1] if err_lines else f"ffmpeg exit {proc.returncode}"
+        print(f"[Stream] SoundCloud HLS download FAILED: {detail[:300]}", flush=True)
+        return None, f"SoundCloud audio download failed: {detail[:200]}"
+
+    try:
+        os.replace(tmp_path, final_path)
+    except OSError as exc:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        return None, f"SoundCloud cache write failed: {exc}"
+
+    # Opportunistically drop expired cache entries so long-running containers
+    # don't accumulate stale audio files in /tmp.
+    try:
+        now = time.time()
+        for name in os.listdir(_SOUNDCLOUD_CACHE_DIR):
+            path = os.path.join(_SOUNDCLOUD_CACHE_DIR, name)
+            try:
+                age = now - os.path.getmtime(path)
+                if (name.endswith(".m4a") and age > _SOUNDCLOUD_CACHE_TTL) or (
+                    name.endswith(".part") and age > 600
+                ):
+                    os.remove(path)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+    print(
+        f"[Stream] SoundCloud HLS cached: {os.path.getsize(final_path)} bytes in {time.time() - started:.1f}s",
+        flush=True,
+    )
+    return final_path, None
+
+
+def _open_soundcloud_stream(source, range_header=None, head_only=False):
+    key = _audio_cache_key(source)
+    with _audio_key_lock(key):
+        cached_path = _soundcloud_cached_file(source)
+        if cached_path:
+            response, cache_err = _serve_cached_audio_file(
+                cached_path,
+                "audio/mp4",
+                range_header,
+                head_only=head_only,
+                label="Cache",
+            )
+            if response is not None:
+                return response, None
+            print(f"[Stream] Cached SoundCloud file unavailable ({cache_err}); re-extracting...", flush=True)
+            try:
+                os.remove(cached_path)
+            except OSError:
+                pass
+
+        base_opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "skip_download": True,
+            "socket_timeout": 30,
+            "proxy": _get_proxy_for_ytdlp(),
+            "cachedir": False,
+            "logger": _QuietYTDLPLogger(),
+        }
+        try:
+            print("[Stream] SoundCloud extract: resolving track info...", flush=True)
+            info = extract_info(source, base_opts, download=False)
+            if isinstance(info, dict) and info.get("entries") and not info.get("formats"):
+                entries = [e for e in info.get("entries") if isinstance(e, dict)]
+                if entries:
+                    info = entries[0]
+                    if not info.get("formats"):
+                        entry_url = info.get("webpage_url") or info.get("url") or ""
+                        if str(entry_url).startswith("http"):
+                            info = extract_info(entry_url, base_opts, download=False)
+        except Exception as exc:
+            err = _clean_ytdlp_error(exc)
+            print(f"[Stream] SoundCloud extraction FAILED: {err}", flush=True)
+            return None, err
+
+        if not isinstance(info, dict):
+            return None, "SoundCloud did not return track information."
+
+        video_title = info.get("title", "Unknown")
+        video_id = info.get("id", "")
+        print(f"[Stream] Found SoundCloud: [{video_id}] {video_title}", flush=True)
+
+        live_status = str(info.get("live_status") or "").lower()
+        if info.get("is_live") or live_status in ("is_live", "is_upcoming", "post_live"):
+            err = "Live streams are not supported for playback."
+            print(f"[Stream] {err} [{video_id}] {video_title}", flush=True)
+            return None, err
+
+        formats = info.get("formats") or []
+        selected_fmt = _pick_audio_format(formats, allow_hls=True)
+        if not selected_fmt:
+            err = "No streamable audio format is available for this SoundCloud track."
+            print(f"[Stream] {err} [{video_id}]", flush=True)
+            return None, err
+
+        print(
+            f"[Stream] Selected SoundCloud audio format: {selected_fmt.get('format_id')} "
+            f"ext={selected_fmt.get('ext')} abr={selected_fmt.get('abr', '?')}kbps "
+            f"protocol={selected_fmt.get('protocol')}",
+            flush=True,
+        )
+        fmt_headers = selected_fmt.get("http_headers")
+        top_headers = info.get("http_headers")
+        if isinstance(fmt_headers, dict) and fmt_headers:
+            base_headers = dict(fmt_headers)
+        elif isinstance(top_headers, dict):
+            base_headers = dict(top_headers)
+        else:
+            base_headers = {}
+
+        if _is_hls_audio_url(selected_fmt):
+            path, err = _download_soundcloud_hls(selected_fmt, source)
+            if err:
+                return None, err
+            response, serve_err = _serve_cached_audio_file(
+                path,
+                "audio/mp4",
+                range_header,
+                head_only=head_only,
+                label="SoundCloud",
+            )
+            if response is not None:
+                return response, None
+            return None, serve_err or "Could not serve SoundCloud audio."
+
+        content_type = _audio_content_type(selected_fmt)
+        response, _, upstream_err = _open_upstream_audio(
+            selected_fmt["url"],
+            content_type,
+            base_headers,
+            range_header,
+            head_only=head_only,
+            label="SoundCloud",
+        )
+        if upstream_err:
+            return None, upstream_err
+        return response, None
+
+
 def open_audio_stream(source, range_header=None, head_only=False):
     _log_warp_context("stream")
     print(f"[Stream] Requested source: {source[:200]}", flush=True)
     if range_header:
         print(f"[Stream] Range header: {range_header}", flush=True)
+
+    if _is_soundcloud_source(source):
+        return _open_soundcloud_stream(source, range_header=range_header, head_only=head_only)
 
     key = _audio_cache_key(source)
     # Single-flight per source: concurrent requests for the same track wait

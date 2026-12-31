@@ -161,6 +161,7 @@ def create_app():
     # Polling endpoints are skipped so they don't drown the log.
     _LOG_SKIP_SUBSTRINGS = (
         "/api/progress",
+        "/api/scrape-progress",
         "/api/health",
         "/api/warp-status",
         "/api/job-status",
