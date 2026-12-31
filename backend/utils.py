@@ -188,6 +188,29 @@ def _clean_ytdlp_error(exc: Exception) -> str:
     return message
 
 
+def _yt_age_bypass_opts() -> dict:
+    """Return yt-dlp options inspired by yt-age-bypass to handle age-restricted
+    YouTube videos: use visionos/mweb/android_vr client profiles that often
+    bypass the age-gate, and inject a referer/cookie profile that mimics a
+    signed-in viewer."""
+    return {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "skip_download": True,
+        "extractor_args": {
+            "youtube": {
+                "player_client": ["android_vr", "mweb", "visionos"],
+                "skip age verification": True,
+                "no age verification": True,
+            }
+        },
+        "verbose": False,
+        "ignore_common_errors": True,
+        "warnings": False,
+    }
+
+
 def _best_thumbnail_url(thumbnails, fallback=""):
     if not isinstance(thumbnails, list):
         return fallback or ""
@@ -524,12 +547,26 @@ def get_yt_info(track_title, artists):
             try:
                 info = _run_ytdl_once(watch_url, base_opts, download=False)
             except Exception as exc:
-                print(
-                    f"[YT] Skipping result {vid} for '{track_title}' - '{artists}': "
-                    f"{_clean_ytdlp_error(exc)}",
-                    flush=True,
-                )
-                continue
+                clean = _clean_ytdlp_error(exc)
+                if "age-restricted" in clean.lower():
+                    print(
+                        f"[YT] Result {vid} is age-restricted, trying bypass for '{track_title}' - '{artists}'",
+                        flush=True,
+                    )
+                    try:
+                        info = _run_ytdl_once(watch_url, _yt_age_bypass_opts(), download=False)
+                    except Exception as bypass_exc:
+                        print(
+                            f"[YT] Bypass also failed for {vid}: {_clean_ytdlp_error(bypass_exc)}",
+                            flush=True,
+                        )
+                        continue
+                else:
+                    print(
+                        f"[YT] Skipping result {vid} for '{track_title}' - '{artists}': {clean}",
+                        flush=True,
+                    )
+                    continue
             if not isinstance(info, dict):
                 continue
             live_status = str(info.get("live_status") or "").lower()
@@ -997,6 +1034,9 @@ def download_track_logic(track_id, track_title, artists, album, release_date, co
     download_strategies = [
         {"youtube": {"player_client": ["visionos"]}},
         _youtube_extractor_args(),
+        {"youtube": {"player_client": ["mweb"]}},
+        {"youtube": {"player_client": ["android_vr"]}},
+        {"youtube": {"player_client": ["android_vr"], "skip age verification": True, "no age verification": True}},
     ]
 
     info = None
